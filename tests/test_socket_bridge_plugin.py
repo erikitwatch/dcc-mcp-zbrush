@@ -893,3 +893,141 @@ def test_bind_failure_is_reported_without_a_bridge_log(monkeypatch) -> None:
     stage, error = captured.call_args.args
     assert stage == "socket_bind"
     assert isinstance(error, OSError)
+
+
+def _talk_to_plugin(plugin, send: bytes, *, hold_open: bool = False) -> bytes:
+    """Run ``plugin._serve_client`` against a real socket and return what it wrote back."""
+    import socket
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(2)
+        with socket.create_connection(listener.getsockname(), timeout=2) as client:
+            conn, _ = listener.accept()
+            sender = threading.Thread(target=lambda: _send_quietly(client, send), daemon=True)
+            sender.start()
+            plugin._serve_client(conn)
+            sender.join(timeout=2)
+            if not hold_open:
+                client.shutdown(socket.SHUT_WR)
+            client.settimeout(2)
+            data = b""
+            try:
+                while True:
+                    part = client.recv(65536)
+                    if not part:
+                        break
+                    data += part
+            except OSError:
+                pass
+    return data
+
+
+def _send_quietly(client, data: bytes) -> None:
+    try:
+        client.sendall(data)
+    except OSError:
+        pass
+
+
+def test_invalid_json_gets_a_parse_error_instead_of_killing_the_thread() -> None:
+    plugin = _load_bridge_plugin()
+
+    reply = json.loads(_talk_to_plugin(plugin, b"{not json\n"))
+
+    assert reply["error"]["code"] == -32700
+    assert reply["id"] is None
+
+
+def test_invalid_utf8_gets_a_parse_error() -> None:
+    plugin = _load_bridge_plugin()
+
+    reply = json.loads(_talk_to_plugin(plugin, b'{"method": "\xff\xfe"}\n'))
+
+    assert reply["error"]["code"] == -32700
+
+
+def test_non_object_request_is_an_invalid_request() -> None:
+    plugin = _load_bridge_plugin()
+
+    for body in (b"[1, 2]\n", b'"ping"\n', b"42\n", b"null\n"):
+        assert json.loads(_talk_to_plugin(plugin, body))["error"]["code"] == -32600
+
+
+def test_incomplete_request_times_out_with_an_error_reply() -> None:
+    plugin = _load_bridge_plugin()
+    plugin._CLIENT_READ_SECONDS = 0.1
+
+    reply = json.loads(_talk_to_plugin(plugin, b'{"method": "ping"', hold_open=True))
+
+    assert reply["error"]["code"] == -32600
+    assert "no complete request line" in reply["error"]["message"]
+
+
+def test_request_size_cap_is_one_megabyte() -> None:
+    assert _load_bridge_plugin()._MAX_REQUEST_BYTES == 1024 * 1024
+
+
+def test_oversized_request_is_rejected_without_being_parsed() -> None:
+    plugin = _load_bridge_plugin()
+    plugin._MAX_REQUEST_BYTES = 1000
+    plugin._route_request = MagicMock()
+    body = b'{"method": "execute_python", "params": {"code": "' + b"x" * 5000 + b'"}}\n'
+
+    reply = json.loads(_talk_to_plugin(plugin, body))
+
+    assert reply["error"]["code"] == -32600
+    assert "larger than 1000 bytes" in reply["error"]["message"]
+    plugin._route_request.assert_not_called()
+
+
+def test_request_without_newline_is_capped_while_reading() -> None:
+    plugin = _load_bridge_plugin()
+    plugin._MAX_REQUEST_BYTES = 1000
+    plugin._route_request = MagicMock()
+
+    reply = json.loads(_talk_to_plugin(plugin, b"x" * 200_000, hold_open=True))
+
+    assert reply["error"]["code"] == -32600
+    plugin._route_request.assert_not_called()
+
+
+def test_a_normal_request_still_round_trips() -> None:
+    plugin = _load_bridge_plugin()
+
+    reply = json.loads(_talk_to_plugin(plugin, b'{"id": 3, "method": "ping"}\n'))
+
+    assert reply["id"] == 3
+    assert reply["result"]["ok"] is True
+
+
+def test_handler_traceback_is_wrapped_in_a_dict() -> None:
+    plugin = _load_bridge_plugin()
+
+    def explode() -> dict:
+        raise RuntimeError("boom")
+
+    plugin._get_scene_info = explode
+
+    response = plugin._handle_zbrush_request("get_scene_info", {}, 9)
+
+    assert response["error"]["code"] == -32000
+    assert response["error"]["message"] == "boom"
+    assert isinstance(response["error"]["data"], dict)
+    assert "RuntimeError: boom" in response["error"]["data"]["traceback"]
+
+
+def test_client_keeps_the_plugin_traceback(monkeypatch) -> None:
+    from dcc_mcp_zbrush.bridge import SocketBridge, ZBrushBridgeError
+
+    plugin = _load_bridge_plugin()
+    plugin._get_scene_info = MagicMock(side_effect=RuntimeError("boom"))
+    reply = plugin._handle_zbrush_request("get_scene_info", {}, 9)
+    bridge = SocketBridge()
+    monkeypatch.setattr(bridge, "_send", lambda _data, **_kw: json.dumps(reply).encode())
+
+    with pytest.raises(ZBrushBridgeError) as caught:
+        bridge.call("get_scene_info")
+
+    assert "RuntimeError: boom" in caught.value.data["traceback"]

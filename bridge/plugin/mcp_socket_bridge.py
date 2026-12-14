@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, Iterator, Optional
 
 _ZBRUSH_REQUEST_LOCK = threading.Lock()
 _CLIENT_READ_SECONDS = 1.0
+_MAX_REQUEST_BYTES = 1024 * 1024
 _UI_POLL_SECONDS = 0.02
 _REQUEST_TIMEOUT_SECONDS = 600.0
 _MAX_REQUEST_TIMEOUT_SECONDS = 3600.0
@@ -163,7 +164,7 @@ def _handle_zbrush_request(method: Any, params: Dict[str, Any], req_id: Any) -> 
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "error": {"code": -32000, "message": str(exc), "data": traceback.format_exc()},
+            "error": {"code": -32000, "message": str(exc), "data": {"traceback": traceback.format_exc()}},
         }
 
 
@@ -1005,28 +1006,71 @@ def _admission_expired(payload: Dict[str, Any]) -> bool:
     return admit_by / 1000.0 < time.time()
 
 
+def _error_response(code: int, message: str) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}}
+
+
+def _send_response(conn: socket.socket, response: Dict[str, Any]) -> None:
+    try:
+        conn.sendall((json.dumps(response) + "\n").encode("utf-8"))
+    except OSError:
+        pass
+
+
+def _reject_oversized(conn: socket.socket) -> None:
+    """Reply, then discard what is still in flight so the reply is not lost to a reset on close."""
+    _send_response(conn, _error_response(-32600, f"Invalid request: larger than {_MAX_REQUEST_BYTES} bytes"))
+    deadline = time.monotonic() + _CLIENT_READ_SECONDS
+    try:
+        conn.shutdown(socket.SHUT_WR)
+        while time.monotonic() < deadline and conn.recv(65536):
+            pass
+    except OSError:
+        pass
+
+
 def _serve_client(conn: socket.socket) -> None:
     with conn:
         conn.settimeout(_CLIENT_READ_SECONDS)
         data = b""
-        while b"\n" not in data:
-            chunk = conn.recv(65536)
-            if not chunk:
-                return
-            data += chunk
+        try:
+            while b"\n" not in data:
+                if len(data) > _MAX_REQUEST_BYTES:
+                    break
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                data += chunk
+        except socket.timeout:
+            _send_response(conn, _error_response(-32600, "Invalid request: no complete request line was received"))
+            return
+        except OSError:
+            return
         line = data.split(b"\n", 1)[0]
-        payload = json.loads(line.decode("utf-8"))
+        if len(line) > _MAX_REQUEST_BYTES:
+            _reject_oversized(conn)
+            return
+        try:
+            payload = json.loads(line.decode("utf-8"))
+        except ValueError as exc:
+            _send_response(conn, _error_response(-32700, f"Parse error: {exc}"))
+            return
+        if not isinstance(payload, dict):
+            _send_response(conn, _error_response(-32600, "Invalid request: expected a JSON object"))
+            return
         if "admit_by_unix_ms" in payload:
             # Only clients that ask for it (they send admit_by_unix_ms) get an
             # acknowledgement, so older clients still read a single reply line.
             # It proves the listener thread is alive before any host work is
             # queued; a host blocked in a native call never gets this far.
-            conn.sendall(_ACK_LINE)
-            if _admission_expired(payload):
-                conn.sendall((json.dumps(_expired_response(payload)) + "\n").encode("utf-8"))
+            try:
+                conn.sendall(_ACK_LINE)
+            except OSError:
                 return
-        response = _route_request(payload)
-        conn.sendall((json.dumps(response) + "\n").encode("utf-8"))
+            if _admission_expired(payload):
+                _send_response(conn, _expired_response(payload))
+                return
+        _send_response(conn, _route_request(payload))
 
 
 def _expired_response(payload: Dict[str, Any]) -> Dict[str, Any]:
