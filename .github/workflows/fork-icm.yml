@@ -1,0 +1,28 @@
+name: Fork ICM
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  icm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Code changes come with their ICM files
+        env:
+          BASE: origin/${{ github.base_ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: bash scripts/check-icm-updated.sh
+      - name: Links in the ICM files resolve
+        run: python3 -I _tools/links.py --only AGENTS.md --only docs/fork --only worker/CONTEXT.md
+      - name: The decisions index is current
+        run: python3 -I scripts/fork/decisions_index.py --check
