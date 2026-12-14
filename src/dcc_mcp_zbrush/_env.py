@@ -15,8 +15,10 @@ ENV_SOCKET_HOST = "DCC_MCP_ZBRUSH_SOCKET_HOST"
 ENV_SOCKET_PORT = "DCC_MCP_ZBRUSH_SOCKET_PORT"
 ENV_AUTOSTART = "DCC_MCP_ZBRUSH_AUTOSTART"
 ENV_ENABLE_GATEWAY_FAILOVER = "DCC_MCP_ZBRUSH_ENABLE_GATEWAY_FAILOVER"
+ENV_ACK_TIMEOUT = "DCC_MCP_ZBRUSH_ACK_TIMEOUT"
 
 DEFAULT_SOCKET_PORT = 9876
+DEFAULT_ACK_TIMEOUT_SEC = 3.0
 
 
 def _env_truthy(name: str) -> bool:
@@ -80,3 +82,20 @@ def resolve_socket_endpoint(
             logger.warning("Invalid %s=%r; using %d", ENV_SOCKET_PORT, raw, DEFAULT_SOCKET_PORT)
             resolved_port = DEFAULT_SOCKET_PORT
     return resolved_host, resolved_port
+
+
+def resolve_ack_timeout(value: Optional[float] = None) -> float:
+    """Seconds to wait for the plugin to acknowledge a request before reporting a block."""
+    if value is not None:
+        return float(value)
+    raw = os.environ.get(ENV_ACK_TIMEOUT, "").strip()
+    if not raw:
+        return DEFAULT_ACK_TIMEOUT_SEC
+    try:
+        resolved = float(raw)
+    except ValueError:
+        resolved = 0.0
+    if resolved <= 0:
+        logger.warning("Invalid %s=%r; using %g", ENV_ACK_TIMEOUT, raw, DEFAULT_ACK_TIMEOUT_SEC)
+        return DEFAULT_ACK_TIMEOUT_SEC
+    return resolved

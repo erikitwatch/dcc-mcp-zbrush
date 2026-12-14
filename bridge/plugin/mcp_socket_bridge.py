@@ -88,7 +88,7 @@ def _handle_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"ok": True, "busy": active is not None, "active_method": active_method},
+            "result": {"ok": True, "busy": active is not None, "active_method": active_method, "ack": True},
         }
 
     with _ZBRUSH_REQUEST_LOCK:
@@ -1041,6 +1041,17 @@ def _route_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     return _dispatch_request(payload)
 
 
+_ACK_LINE = b'{"jsonrpc": "2.0", "ack": true}\n'
+
+
+def _admission_expired(payload: Dict[str, Any]) -> bool:
+    """True when the client's acknowledgement window closed before this was read."""
+    admit_by = payload.get("admit_by_unix_ms")
+    if isinstance(admit_by, bool) or not isinstance(admit_by, (int, float)) or not math.isfinite(admit_by):
+        return False
+    return admit_by / 1000.0 < time.time()
+
+
 def _serve_client(conn: socket.socket) -> None:
     with conn:
         conn.settimeout(_CLIENT_READ_SECONDS)
@@ -1052,6 +1063,15 @@ def _serve_client(conn: socket.socket) -> None:
             data += chunk
         line = data.split(b"\n", 1)[0]
         payload = json.loads(line.decode("utf-8"))
+        if "admit_by_unix_ms" in payload:
+            # Only clients that ask for it (they send admit_by_unix_ms) get an
+            # acknowledgement, so older clients still read a single reply line.
+            # It proves the listener thread is alive before any host work is
+            # queued; a host blocked in a native call never gets this far.
+            conn.sendall(_ACK_LINE)
+            if _admission_expired(payload):
+                conn.sendall((json.dumps(_expired_response(payload)) + "\n").encode("utf-8"))
+                return
         response = _route_request(payload)
         conn.sendall((json.dumps(response) + "\n").encode("utf-8"))
 

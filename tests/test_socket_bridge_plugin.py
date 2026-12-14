@@ -90,7 +90,7 @@ def test_bridge_rejects_parallel_dispatch_instead_of_queueing_sdk_work() -> None
         busy = bridge._dispatch_request({"id": 2, "method": "get_scene_info"})
         bridge._drain_request_queue()
 
-        assert status["result"] == {"ok": True, "busy": True, "active_method": "execute_python"}
+        assert status["result"] == {"ok": True, "busy": True, "active_method": "execute_python", "ack": True}
         assert busy["error"]["code"] == -32001
         assert busy["error"]["data"]["retryable"] is True
         assert first.result(timeout=1) == {"id": 1, "result": {"ok": True}}
@@ -102,7 +102,7 @@ def test_bridge_ping_bypasses_main_thread_queue_and_reports_busy_state() -> None
 
     response = bridge._route_request({"jsonrpc": "2.0", "id": 7, "method": "ping"})
 
-    assert response["result"] == {"ok": True, "busy": False, "active_method": None}
+    assert response["result"] == {"ok": True, "busy": False, "active_method": None, "ack": True}
     bridge._dispatch_request.assert_not_called()
 
 
