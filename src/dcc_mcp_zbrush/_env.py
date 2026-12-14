@@ -17,11 +17,13 @@ ENV_AUTOSTART = "DCC_MCP_ZBRUSH_AUTOSTART"
 ENV_ENABLE_GATEWAY_FAILOVER = "DCC_MCP_ZBRUSH_ENABLE_GATEWAY_FAILOVER"
 ENV_ACK_TIMEOUT = "DCC_MCP_ZBRUSH_ACK_TIMEOUT"
 ENV_ALLOW_EXECUTE_PYTHON = "DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON"
+ENV_REFINE_MAX_FACES = "DCC_MCP_ZBRUSH_REFINE_MAX_FACES"
 ENV_OBJ_PREFLIGHT_MAX_MB = "DCC_MCP_ZBRUSH_OBJ_PREFLIGHT_MAX_MB"
 
 DEFAULT_SOCKET_PORT = 9876
 DEFAULT_ACK_TIMEOUT_SEC = 3.0
 DEFAULT_OBJ_PREFLIGHT_MAX_MB = 1024
+DEFAULT_REFINE_MAX_FACES = 20_000_000
 
 
 def _env_truthy(name: str) -> bool:
@@ -122,3 +124,18 @@ def resolve_obj_preflight_max_bytes() -> int:
 def resolve_allow_execute_python() -> bool:
     """True only when ``DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON`` opts in to raw Python execution."""
     return _env_truthy(ENV_ALLOW_EXECUTE_PYTHON)
+
+
+def resolve_refine_max_faces() -> int:
+    """Face-count ceiling a refine may reach after its Divide operations."""
+    raw = os.environ.get(ENV_REFINE_MAX_FACES, "").strip()
+    if not raw:
+        return DEFAULT_REFINE_MAX_FACES
+    try:
+        resolved = int(raw)
+    except ValueError:
+        resolved = 0
+    if resolved <= 0:
+        logger.warning("Invalid %s=%r; using %d", ENV_REFINE_MAX_FACES, raw, DEFAULT_REFINE_MAX_FACES)
+        return DEFAULT_REFINE_MAX_FACES
+    return resolved

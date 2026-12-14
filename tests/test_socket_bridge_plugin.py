@@ -270,6 +270,8 @@ def test_bridge_dispatches_refine_active_subtool_on_host_thread() -> None:
     bridge = _load_bridge_plugin()
     mock_zbc = MagicMock()
     mock_zbc.get_active_tool_path.return_value = r"F:\models\signal_forge"
+    mock_zbc.query_mesh3d.return_value = [1_000.0]
+    mock_zbc.get.side_effect = lambda path: {"Tool:Deformation:Polish": 3.0, "Tool:Deformation:Inflate": -2.0}[path]
     bridge._import_zbc = lambda: mock_zbc
 
     response = bridge._handle_zbrush_request(
@@ -287,6 +289,8 @@ def test_bridge_dispatches_refine_active_subtool_on_host_thread() -> None:
     assert mock_zbc.set.call_args_list == [
         call("Tool:Deformation:Polish", 8.0),
         call("Tool:Deformation:Inflate", 0.5),
+        call("Tool:Deformation:Polish", 3.0),
+        call("Tool:Deformation:Inflate", -2.0),
     ]
 
 
@@ -1207,3 +1211,120 @@ def test_failed_subdivision_restore_is_raised_when_the_bake_succeeded(tmp_path) 
         bridge._bake_active_subtool_map("normal", str(tmp_path / "normal.tif"), 512, 512, True, 8)
 
     assert not (tmp_path / "normal.tif").exists()
+
+
+def _plugin_refine_zbc(face_count: float) -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.query_mesh3d.return_value = [face_count]
+    mock_zbc.get.side_effect = lambda path: {"Tool:Deformation:Polish": 3.0, "Tool:Deformation:Inflate": -2.0}[path]
+    return mock_zbc
+
+
+def test_bridge_refuses_a_refine_over_the_face_ceiling(monkeypatch) -> None:
+    bridge = _load_bridge_plugin()
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _plugin_refine_zbc(6_000_000)
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._refine_active_subtool(1, 5, 0)
+
+    assert result["error"] == "REFINE_TOO_LARGE"
+    assert (result["face_count"], result["projected_face_count"], result["max_face_count"]) == (
+        6_000_000,
+        24_000_000,
+        20_000_000,
+    )
+    mock_zbc.press.assert_not_called()
+    mock_zbc.set.assert_not_called()
+
+
+def test_bridge_refine_allows_exactly_the_ceiling_and_honours_the_environment(monkeypatch) -> None:
+    bridge = _load_bridge_plugin()
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _plugin_refine_zbc(5_000_000)
+    bridge._import_zbc = lambda: mock_zbc
+
+    assert bridge._refine_active_subtool(1, 0, 0)["projected_face_count"] == 20_000_000
+
+    monkeypatch.setenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", "1000")
+    assert bridge._refine_active_subtool(2, 0, 0)["error"] == "REFINE_TOO_LARGE"
+    monkeypatch.setenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", "garbage")
+    assert bridge._refine_active_subtool(1, 0, 0)["projected_face_count"] == 20_000_000
+
+
+def test_bridge_refine_restores_sliders_when_a_divide_fails(monkeypatch) -> None:
+    bridge = _load_bridge_plugin()
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _plugin_refine_zbc(1_000)
+    mock_zbc.press.side_effect = RuntimeError("divide failed")
+    bridge._import_zbc = lambda: mock_zbc
+
+    with pytest.raises(RuntimeError, match="divide failed"):
+        bridge._refine_active_subtool(2, 12, 1.5)
+
+    assert mock_zbc.set.call_args_list == [
+        call("Tool:Deformation:Polish", 3.0),
+        call("Tool:Deformation:Inflate", -2.0),
+    ]
+
+
+def _plugin_remesh_zbc(*, delete_enabled: bool = True) -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.side_effect = lambda path: path != "Tool:SubTool:Delete" or delete_enabled
+    mock_zbc.query_mesh3d.return_value = [5_000_000.0]
+    counts = {"subtools": 1}
+
+    def press(path: str) -> None:
+        if path == "Tool:SubTool:Duplicate":
+            counts["subtools"] += 1
+        elif path == "Tool:SubTool:Delete":
+            counts["subtools"] -= 1
+        elif path == "Tool:Geometry:ZRemesher":
+            raise RuntimeError("remesh failed")
+
+    mock_zbc.press.side_effect = press
+    mock_zbc.get_subtool_count.side_effect = lambda: counts["subtools"]
+    return mock_zbc
+
+
+def test_bridge_remesh_failure_deletes_the_duplicate() -> None:
+    bridge = _load_bridge_plugin()
+    mock_zbc = _plugin_remesh_zbc()
+    bridge._import_zbc = lambda: mock_zbc
+
+    with pytest.raises(RuntimeError, match="remesh failed"):
+        bridge._remesh_active_subtool(50_000, True)
+
+    assert mock_zbc.press.call_args_list[-1] == call("Tool:SubTool:Delete")
+    assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
+
+
+def test_bridge_remesh_failure_reports_an_undeletable_duplicate() -> None:
+    bridge = _load_bridge_plugin()
+    bridge._import_zbc = lambda: _plugin_remesh_zbc(delete_enabled=False)
+
+    with pytest.raises(RuntimeError, match="remesh failed; the duplicate subtool could not be removed"):
+        bridge._remesh_active_subtool(50_000, True)
+
+
+def test_bridge_remesh_failure_without_a_duplicate_deletes_nothing() -> None:
+    bridge = _load_bridge_plugin()
+    mock_zbc = _plugin_remesh_zbc()
+    bridge._import_zbc = lambda: mock_zbc
+
+    with pytest.raises(RuntimeError, match="remesh failed"):
+        bridge._remesh_active_subtool(50_000, False)
+
+    assert call("Tool:SubTool:Delete") not in mock_zbc.press.call_args_list
+
+
+def test_discarding_a_duplicate_never_deletes_when_none_was_created() -> None:
+    bridge = _load_bridge_plugin()
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.return_value = True
+    mock_zbc.get_subtool_count.return_value = 3
+
+    assert bridge._discard_duplicate(mock_zbc, 3) is True
+    mock_zbc.press.assert_not_called()

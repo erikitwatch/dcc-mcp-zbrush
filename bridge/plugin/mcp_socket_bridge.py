@@ -35,6 +35,8 @@ _MAX_REQUEST_TIMEOUT_SECONDS = 3600.0
 _POLYFRAME_CONTROL = "Transform:PolyF"
 _DUPLICATE_CONTROL = "Tool:SubTool:Duplicate"
 _MAX_LOWER_RES_STEPS = 16
+_REFINE_MAX_FACES_ENV = "DCC_MCP_ZBRUSH_REFINE_MAX_FACES"
+_REFINE_DEFAULT_MAX_FACES = 20_000_000
 _DELETE_SUBTOOL_CONTROL = "Tool:SubTool:Delete"
 _REQUEST_QUEUE: "queue.Queue[Dict[str, Any]]" = queue.Queue()
 _BRIDGE_THREAD: Optional[threading.Thread] = None
@@ -394,12 +396,37 @@ def _refine_active_subtool(
     inflate: float,
 ) -> Dict[str, Any]:
     zbc = _import_zbc()
-    for _ in range(subdivision_levels):
-        zbc.press("Tool:Geometry:Divide")
+    ceiling = _env_int(_REFINE_MAX_FACES_ENV, _REFINE_DEFAULT_MAX_FACES)
+    if ceiling <= 0:
+        ceiling = _REFINE_DEFAULT_MAX_FACES
+    face_count = int(zbc.query_mesh3d(1)[0])
+    projected = face_count * 4 ** max(0, subdivision_levels)
+    if projected > ceiling:
+        return {
+            "success": False,
+            "message": (
+                f"Refining {face_count} faces by {subdivision_levels} level(s) would reach {projected} faces, "
+                f"over the {ceiling} face ceiling ({_REFINE_MAX_FACES_ENV})"
+            ),
+            "error": "REFINE_TOO_LARGE",
+            "face_count": face_count,
+            "projected_face_count": projected,
+            "max_face_count": ceiling,
+        }
+    deformations = {}
     if polish:
-        zbc.set("Tool:Deformation:Polish", polish)
+        deformations["Tool:Deformation:Polish"] = polish
     if inflate:
-        zbc.set("Tool:Deformation:Inflate", inflate)
+        deformations["Tool:Deformation:Inflate"] = inflate
+    originals = {item_path: zbc.get(item_path) for item_path in deformations}
+    try:
+        for _ in range(subdivision_levels):
+            zbc.press("Tool:Geometry:Divide")
+        for item_path, value in deformations.items():
+            zbc.set(item_path, value)
+    finally:
+        for item_path, value in originals.items():
+            zbc.set(item_path, value)
     path = str(zbc.get_active_tool_path() or "")
     return {
         "active_tool_path": path,
@@ -407,6 +434,8 @@ def _refine_active_subtool(
         "subdivision_levels": subdivision_levels,
         "polish": polish,
         "inflate": inflate,
+        "face_count_before": face_count,
+        "projected_face_count": projected,
     }
 
 
@@ -421,19 +450,26 @@ def _remesh_active_subtool(target_face_count: int, duplicate: bool) -> Dict[str,
     zbc = _import_zbc()
     target_control = "Tool:Geometry:ZRemesher:Target Polygons Count"
     remesh_control = "Tool:Geometry:ZRemesher"
-    duplicate_control = "Tool:SubTool:Duplicate"
     required = [target_control, remesh_control]
     if duplicate:
-        required.append(duplicate_control)
+        required.append(_DUPLICATE_CONTROL)
     _require_controls(zbc, *required)
 
     face_count_before = int(zbc.query_mesh3d(1)[0])
+    subtool_count_before = int(zbc.get_subtool_count())
+    duplicated = False
     started = time.perf_counter()
-    with _quiet_ui_actions(zbc):
-        if duplicate:
-            zbc.press(duplicate_control)
-        zbc.set(target_control, target_face_count / 1000.0)
-        zbc.press(remesh_control)
+    try:
+        with _quiet_ui_actions(zbc):
+            if duplicate:
+                duplicated = True
+                zbc.press(_DUPLICATE_CONTROL)
+            zbc.set(target_control, target_face_count / 1000.0)
+            zbc.press(remesh_control)
+    except Exception as exc:
+        if duplicated and not _discard_duplicate(zbc, subtool_count_before):
+            raise RuntimeError(f"{exc}; the duplicate subtool could not be removed") from exc
+        raise
     path = str(zbc.get_active_tool_path() or "")
     return {
         "active_tool_path": path,
@@ -898,9 +934,10 @@ def _active_mesh_is_empty(zbc: Any) -> bool:
 
 
 def _discard_duplicate(zbc: Any, subtool_count_before: int) -> bool:
-    """Delete the subtool a failed import duplicated; True once the count is back."""
+    """Delete the subtool a failed operation duplicated; True once the count is back."""
     try:
-        if zbc.exists(_DELETE_SUBTOOL_CONTROL) and zbc.is_enabled(_DELETE_SUBTOOL_CONTROL):
+        duplicated = int(zbc.get_subtool_count()) == subtool_count_before + 1
+        if duplicated and zbc.exists(_DELETE_SUBTOOL_CONTROL) and zbc.is_enabled(_DELETE_SUBTOOL_CONTROL):
             zbc.press(_DELETE_SUBTOOL_CONTROL)
         return int(zbc.get_subtool_count()) == subtool_count_before
     except Exception:

@@ -103,11 +103,15 @@ tools:
   - name: refine_active_subtool
     description: >-
       Subdivide the active subtool and optionally apply Polish and Inflate
-      deformations. Use for a bounded, typed sculpt refinement pass before
-      exporting the asset to downstream DCCs.
+      deformations, then restore both sliders. Each Divide multiplies the face
+      count by four; the call is refused when the result would exceed
+      DCC_MCP_ZBRUSH_REFINE_MAX_FACES (20 million by default). Use for a
+      bounded, typed sculpt refinement pass before exporting the asset to
+      downstream DCCs.
     source_file: scripts/refine_active_subtool.py
     execution: sync
     affinity: main
+    timeout_hint_secs: 600
     group: core
     annotations:
       destructive_hint: true

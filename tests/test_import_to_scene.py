@@ -175,7 +175,7 @@ class TestImportToSceneSkill:
 
         mock_zbc = self._make_mock_zbc()
         mock_zbc.is_enabled.side_effect = lambda path: path in {"Tool:SubTool:Duplicate", "Tool:SubTool:Delete"}
-        mock_zbc.get_subtool_count.side_effect = [1, 2, 1]
+        mock_zbc.get_subtool_count.side_effect = [1, 2, 2, 1]
 
         def press(path: str) -> None:
             if path == "Tool:Import":

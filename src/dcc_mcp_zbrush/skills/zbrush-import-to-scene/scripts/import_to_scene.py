@@ -20,13 +20,12 @@ from dcc_mcp_zbrush._obj_preflight import (
     obj_preflight_unverifiable_error,
     scan_obj_oversized_faces,
 )
-from dcc_mcp_zbrush._skill_host import run_quiet_ui, subtool_name_from_path
+from dcc_mcp_zbrush._skill_host import discard_duplicate_subtool, run_quiet_ui, subtool_name_from_path
 from dcc_mcp_zbrush.api import with_zbrush, zb_error, zb_success
 
 _SUPPORTED_FORMATS = {AssetFormat.OBJ, AssetFormat.UNKNOWN}
 _DUPLICATE_CONTROL = "Tool:SubTool:Duplicate"
 _MAX_LOWER_RES_STEPS = 16
-_DELETE_SUBTOOL_CONTROL = "Tool:SubTool:Delete"
 
 
 def _is_supported_variant(variant: AssetFileVariant) -> bool:
@@ -49,35 +48,6 @@ def _active_mesh_is_empty(zbc: Any) -> bool:
         return int(zbc.query_mesh3d(0)[0]) == 0
     except Exception:
         return False
-
-
-def _discard_duplicate(zbc: Any, subtool_count_before: int) -> bool:
-    """Delete the subtool a failed import duplicated; True once the count is back."""
-    try:
-        if zbc.exists(_DELETE_SUBTOOL_CONTROL) and zbc.is_enabled(_DELETE_SUBTOOL_CONTROL):
-            zbc.press(_DELETE_SUBTOOL_CONTROL)
-        return int(zbc.get_subtool_count()) == subtool_count_before
-    except Exception:
-        return False
-
-
-def _preflight_failure(file_path: str) -> Optional[Dict[str, Any]]:
-    """Scan the OBJ before anything is sent to ZBrush.
-
-    A face with more than four vertices makes ZBrush's OBJ importer raise a
-    blocking Note. While it is open the main thread holds the GIL and the
-    bridge cannot answer, so refuse before pressing Tool:Import. A missing file
-    is left for the host to report.
-    """
-    abs_path = os.path.abspath(file_path)
-    if not os.path.isfile(abs_path):
-        return None
-    preflight = scan_obj_oversized_faces(abs_path)
-    if not preflight["ok"]:
-        return obj_preflight_unverifiable_error(preflight)
-    if preflight["oversized"]:
-        return obj_preflight_error(preflight)
-    return None
 
 
 def _import(zbc: Any, file_path: str) -> Dict[str, Any]:
@@ -135,7 +105,7 @@ def _import(zbc: Any, file_path: str) -> Dict[str, Any]:
                 "message": f"ZBrush could not import {abs_path}: {exc}",
                 "error": "IMPORT_FAILED",
                 "imported_nodes": [],
-                "duplicate_removed": _discard_duplicate(zbc, subtool_count_before),
+                "duplicate_removed": discard_duplicate_subtool(zbc, subtool_count_before),
             }
 
     run_quiet_ui(zbc, import_obj)

@@ -143,6 +143,8 @@ def test_refine_active_subtool_uses_typed_zbrush_operations() -> None:
     mod = _load_script("zbrush-subtool", "refine_active_subtool.py")
     mock_zbc = MagicMock()
     mock_zbc.get_active_tool_path.return_value = "/ZBrush/signal_forge.ZTL"
+    mock_zbc.query_mesh3d.return_value = [1_000.0]
+    mock_zbc.get.side_effect = lambda path: {"Tool:Deformation:Polish": 3.0, "Tool:Deformation:Inflate": -2.0}[path]
 
     with patch(
         "dcc_mcp_zbrush._skill_host.run_in_zbrush",
@@ -162,6 +164,8 @@ def test_refine_active_subtool_uses_typed_zbrush_operations() -> None:
     assert mock_zbc.set.call_args_list == [
         call("Tool:Deformation:Polish", 12.0),
         call("Tool:Deformation:Inflate", 1.5),
+        call("Tool:Deformation:Polish", 3.0),
+        call("Tool:Deformation:Inflate", -2.0),
     ]
 
 
@@ -562,3 +566,134 @@ def test_bake_active_subtool_map_failed_restore_does_not_mask_the_bake_error(tmp
         mod._bake(mock_zbc, "normal", str(tmp_path / "normal.tif"), 512, 512, True, 8)
 
     assert "could not restore the original subdivision level" in str(caught.value.__cause__)
+
+
+def _refine_zbc(face_count: float) -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.query_mesh3d.return_value = [face_count]
+    mock_zbc.get.side_effect = lambda path: {"Tool:Deformation:Polish": 3.0, "Tool:Deformation:Inflate": -2.0}[path]
+    return mock_zbc
+
+
+def test_refine_active_subtool_refuses_a_result_over_the_face_ceiling(monkeypatch) -> None:
+    mod = _load_script("zbrush-subtool", "refine_active_subtool.py")
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _refine_zbc(6_000_000)
+
+    with patch(
+        "dcc_mcp_zbrush._skill_host.run_in_zbrush",
+        lambda embedded, *_a, **_k: embedded(mock_zbc),
+    ):
+        result = mod.refine_active_subtool(subdivision_levels=1, polish=5)
+
+    assert result["success"] is False
+    assert result["error"] == "REFINE_TOO_LARGE"
+    assert result["context"]["projected_face_count"] == 24_000_000
+    assert result["context"]["max_face_count"] == 20_000_000
+    mock_zbc.press.assert_not_called()
+    mock_zbc.set.assert_not_called()
+
+
+def test_refine_active_subtool_allows_exactly_the_ceiling(monkeypatch) -> None:
+    mod = _load_script("zbrush-subtool", "refine_active_subtool.py")
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _refine_zbc(5_000_000)
+
+    result = mod._refine(mock_zbc, 1, 0, 0)
+
+    assert result["projected_face_count"] == 20_000_000
+    assert mock_zbc.press.call_args_list == [call("Tool:Geometry:Divide")]
+
+
+def test_refine_face_ceiling_is_configurable(monkeypatch) -> None:
+    mod = _load_script("zbrush-subtool", "refine_active_subtool.py")
+    monkeypatch.setenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", "1000")
+    mock_zbc = _refine_zbc(300)
+
+    result = mod._refine(mock_zbc, 2, 0, 0)
+
+    assert result["error"] == "REFINE_TOO_LARGE"
+    assert result["projected_face_count"] == 4_800
+    mock_zbc.press.assert_not_called()
+
+
+def test_refine_restores_sliders_when_a_divide_fails(monkeypatch) -> None:
+    mod = _load_script("zbrush-subtool", "refine_active_subtool.py")
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _refine_zbc(1_000)
+    mock_zbc.press.side_effect = RuntimeError("divide failed")
+
+    with pytest.raises(RuntimeError, match="divide failed"):
+        mod._refine(mock_zbc, 2, 12, 1.5)
+
+    assert mock_zbc.set.call_args_list == [
+        call("Tool:Deformation:Polish", 3.0),
+        call("Tool:Deformation:Inflate", -2.0),
+    ]
+
+
+def test_refine_leaves_sliders_alone_when_no_deformation_is_requested(monkeypatch) -> None:
+    mod = _load_script("zbrush-subtool", "refine_active_subtool.py")
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _refine_zbc(1_000)
+
+    mod._refine(mock_zbc, 1, 0, 0)
+
+    mock_zbc.get.assert_not_called()
+    mock_zbc.set.assert_not_called()
+
+
+def test_refine_tool_declares_a_timeout_hint() -> None:
+    data = yaml.safe_load((_SKILLS_ROOT / "zbrush-subtool" / "tools.yaml").read_text(encoding="utf-8"))
+    refine = next(tool for tool in data["tools"] if tool["name"] == "refine_active_subtool")
+
+    assert refine["timeout_hint_secs"] == 600
+
+
+def _remesh_zbc(*, delete_enabled: bool = True) -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.side_effect = lambda path: path != "Tool:SubTool:Delete" or delete_enabled
+    mock_zbc.query_mesh3d.return_value = [5_000_000.0]
+    counts = {"subtools": 1}
+
+    def press(path: str) -> None:
+        if path == "Tool:SubTool:Duplicate":
+            counts["subtools"] += 1
+        elif path == "Tool:SubTool:Delete":
+            counts["subtools"] -= 1
+        elif path == "Tool:Geometry:ZRemesher":
+            raise RuntimeError("remesh failed")
+
+    mock_zbc.press.side_effect = press
+    mock_zbc.get_subtool_count.side_effect = lambda: counts["subtools"]
+    return mock_zbc
+
+
+def test_remesh_failure_deletes_the_duplicate_it_created() -> None:
+    mod = _load_script("zbrush-subtool", "remesh_active_subtool.py")
+    mock_zbc = _remesh_zbc()
+
+    with pytest.raises(RuntimeError, match="remesh failed"):
+        mod._remesh(mock_zbc, 50_000, True)
+
+    assert mock_zbc.press.call_args_list[-1] == call("Tool:SubTool:Delete")
+    assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
+
+
+def test_remesh_failure_reports_a_duplicate_it_could_not_delete() -> None:
+    mod = _load_script("zbrush-subtool", "remesh_active_subtool.py")
+    mock_zbc = _remesh_zbc(delete_enabled=False)
+
+    with pytest.raises(RuntimeError, match="remesh failed; the duplicate subtool could not be removed"):
+        mod._remesh(mock_zbc, 50_000, True)
+
+
+def test_remesh_failure_without_a_duplicate_deletes_nothing() -> None:
+    mod = _load_script("zbrush-subtool", "remesh_active_subtool.py")
+    mock_zbc = _remesh_zbc()
+
+    with pytest.raises(RuntimeError, match="remesh failed"):
+        mod._remesh(mock_zbc, 50_000, False)
+
+    assert call("Tool:SubTool:Delete") not in mock_zbc.press.call_args_list

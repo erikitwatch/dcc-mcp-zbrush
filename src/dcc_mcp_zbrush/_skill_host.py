@@ -25,6 +25,20 @@ def run_quiet_ui(zbc: Any, action: Callable[[], None]) -> None:
         action()
 
 
+DELETE_SUBTOOL_CONTROL = "Tool:SubTool:Delete"
+
+
+def discard_duplicate_subtool(zbc: Any, subtool_count_before: int) -> bool:
+    """Delete the subtool a failed operation duplicated; True once the count is back."""
+    try:
+        duplicated = int(zbc.get_subtool_count()) == subtool_count_before + 1
+        if duplicated and zbc.exists(DELETE_SUBTOOL_CONTROL) and zbc.is_enabled(DELETE_SUBTOOL_CONTROL):
+            zbc.press(DELETE_SUBTOOL_CONTROL)
+        return int(zbc.get_subtool_count()) == subtool_count_before
+    except Exception:
+        return False
+
+
 def subtool_name_from_path(path: str) -> str:
     """Return the leaf name from either Windows or slash-separated ZBrush paths."""
     return ntpath.basename(path)

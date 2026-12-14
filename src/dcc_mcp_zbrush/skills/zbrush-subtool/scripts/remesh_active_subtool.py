@@ -6,7 +6,7 @@ import time
 
 from dcc_mcp_core.skill import skill_entry
 
-from dcc_mcp_zbrush._skill_host import quiet_ui_actions, subtool_name_from_path
+from dcc_mcp_zbrush._skill_host import discard_duplicate_subtool, quiet_ui_actions, subtool_name_from_path
 from dcc_mcp_zbrush.api import with_zbrush, zb_success
 
 _TARGET_CONTROL = "Tool:Geometry:ZRemesher:Target Polygons Count"
@@ -23,12 +23,20 @@ def _remesh(zbc, target_face_count: int, duplicate: bool) -> dict:
         raise RuntimeError(f"Missing required ZBrush controls: {', '.join(missing)}")
 
     face_count_before = int(zbc.query_mesh3d(1)[0])
+    subtool_count_before = int(zbc.get_subtool_count())
+    duplicated = False
     started = time.perf_counter()
-    with quiet_ui_actions(zbc):
-        if duplicate:
-            zbc.press(_DUPLICATE_CONTROL)
-        zbc.set(_TARGET_CONTROL, target_face_count / 1000.0)
-        zbc.press(_REMESH_CONTROL)
+    try:
+        with quiet_ui_actions(zbc):
+            if duplicate:
+                duplicated = True
+                zbc.press(_DUPLICATE_CONTROL)
+            zbc.set(_TARGET_CONTROL, target_face_count / 1000.0)
+            zbc.press(_REMESH_CONTROL)
+    except Exception as exc:
+        if duplicated and not discard_duplicate_subtool(zbc, subtool_count_before):
+            raise RuntimeError(f"{exc}; the duplicate subtool could not be removed") from exc
+        raise
     elapsed_seconds = time.perf_counter() - started
 
     path = str(zbc.get_active_tool_path() or "")

@@ -331,3 +331,4 @@ class TestErrorPayloads:
 
         assert payload["error"] == "OBJ_PREFLIGHT_FAILED"
         assert "UNREADABLE" in payload["message"]
+
