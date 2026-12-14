@@ -831,3 +831,65 @@ def test_bridge_reports_a_duplicate_it_could_not_delete(tmp_path) -> None:
 
     assert result["error"] == "IMPORT_FAILED"
     assert result["duplicate_removed"] is False
+
+
+def test_listener_uses_exclusive_address_use_on_windows(monkeypatch) -> None:
+    import socket
+
+    bridge = _load_bridge_plugin()
+    monkeypatch.setattr(bridge.sys, "platform", "win32")
+    assert bridge._listener_socket_option() == bridge._SO_EXCLUSIVEADDRUSE
+    assert bridge._listener_socket_option() != socket.SO_REUSEADDR
+    monkeypatch.setattr(bridge.sys, "platform", "linux")
+    assert bridge._listener_socket_option() == socket.SO_REUSEADDR
+    monkeypatch.setattr(bridge.sys, "platform", "darwin")
+    assert bridge._listener_socket_option() == socket.SO_REUSEADDR
+
+
+def test_listener_applies_the_selected_option_before_binding(monkeypatch) -> None:
+    import socket
+
+    bridge = _load_bridge_plugin()
+    monkeypatch.setattr(bridge.sys, "platform", "win32")
+    events: list[tuple] = []
+    fake = MagicMock()
+    fake.__enter__.return_value = fake
+    fake.setsockopt.side_effect = lambda *args: events.append(("setsockopt", *args))
+
+    def bind(address) -> None:
+        events.append(("bind", address))
+        raise OSError("in use")
+
+    fake.bind.side_effect = bind
+    monkeypatch.setattr(bridge.socket, "socket", lambda *_args: fake)
+    monkeypatch.setattr(bridge, "_report_listener_failure", MagicMock())
+
+    with pytest.raises(OSError, match="in use"):
+        bridge._serve_forever("127.0.0.1", 9876)
+
+    assert events[0] == ("setsockopt", socket.SOL_SOCKET, bridge._SO_EXCLUSIVEADDRUSE, 1)
+    assert events[1] == ("bind", ("127.0.0.1", 9876))
+
+
+def test_bind_failure_is_reported_without_a_bridge_log(monkeypatch) -> None:
+    import contextlib
+    import io
+
+    bridge = _load_bridge_plugin()
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_BRIDGE_LOG", raising=False)
+    captured = MagicMock()
+    monkeypatch.setattr(bridge, "_capture_bootstrap_error", captured)
+    fake = MagicMock()
+    fake.__enter__.return_value = fake
+    fake.bind.side_effect = OSError("address already in use")
+    monkeypatch.setattr(bridge.socket, "socket", lambda *_args: fake)
+    console = io.StringIO()
+
+    with contextlib.redirect_stdout(console), pytest.raises(OSError, match="already in use"):
+        bridge._serve_forever("127.0.0.1", 9876)
+
+    assert "could not listen on 127.0.0.1:9876" in console.getvalue()
+    assert "address already in use" in console.getvalue()
+    stage, error = captured.call_args.args
+    assert stage == "socket_bind"
+    assert isinstance(error, OSError)

@@ -1169,11 +1169,25 @@ def _drain_request_queue() -> None:
                 pending["event"].set()
 
 
+_SO_EXCLUSIVEADDRUSE = getattr(socket, "SO_EXCLUSIVEADDRUSE", -5)
+
+
+def _listener_socket_option() -> int:
+    """Windows lets a second process bind a port that SO_REUSEADDR shares; refuse that."""
+    return _SO_EXCLUSIVEADDRUSE if sys.platform == "win32" else socket.SO_REUSEADDR
+
+
+def _report_listener_failure(host: str, port: int, error: BaseException) -> None:
+    """Surface a listener failure on the ZBrush console even when no bridge log is configured."""
+    print(f"[dcc-mcp-zbrush] socket bridge could not listen on {host}:{port}: {error}")
+    _capture_bootstrap_error("socket_bind", error)
+
+
 def _serve_forever(host: str, port: int) -> None:
     """Accept socket clients on a background listener thread."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.setsockopt(socket.SOL_SOCKET, _listener_socket_option(), 1)
             server.bind((host, port))
             server.listen(5)
             _mark(f"listening {host}:{port}")
@@ -1181,8 +1195,9 @@ def _serve_forever(host: str, port: int) -> None:
             while True:
                 conn, _addr = server.accept()
                 threading.Thread(target=_serve_client, args=(conn,), daemon=True).start()
-    except BaseException:
+    except BaseException as exc:
         _mark("listener failed\n" + traceback.format_exc())
+        _report_listener_failure(host, port, exc)
         raise
 
 
