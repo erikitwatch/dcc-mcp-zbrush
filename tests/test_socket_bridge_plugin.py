@@ -1163,3 +1163,47 @@ def test_import_stops_lowering_at_the_cap_and_deletes_the_duplicate(tmp_path) ->
     assert presses.count("Tool:Geometry:Lower Res") == 16
     assert "Tool:Import" not in presses
     assert result["duplicate_removed"] is True
+
+
+def _bake_with_unrestorable_subdivision(tmp_path, export_error):
+    bridge = _load_bridge_plugin()
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    lower_res_enabled = iter((True, False))
+    mock_zbc.is_enabled.side_effect = lambda path: (
+        next(lower_res_enabled) if path == "Tool:Geometry:Lower Res" else path != "Tool:Geometry:Higher Res"
+    )
+    mock_zbc.query_mesh3d.return_value = [0.0, 0.0, 1.0, 1.0]
+    mock_zbc.get.return_value = 7.0
+    state: dict[str, str] = {}
+    mock_zbc.set_next_filename.side_effect = lambda path: state.update(path=path)
+
+    def press(item_path: str) -> None:
+        if item_path == "Texture:Export":
+            if export_error:
+                raise export_error
+            Path(state["path"]).write_bytes(b"map")
+
+    mock_zbc.press.side_effect = press
+    bridge._import_zbc = lambda: mock_zbc
+    return bridge, mock_zbc
+
+
+def test_failed_subdivision_restore_does_not_mask_the_bake_error(tmp_path) -> None:
+    bridge, mock_zbc = _bake_with_unrestorable_subdivision(tmp_path, RuntimeError("export failed"))
+
+    with pytest.raises(RuntimeError, match="export failed") as caught:
+        bridge._bake_active_subtool_map("normal", str(tmp_path / "normal.tif"), 512, 512, True, 8)
+
+    assert "could not restore the original subdivision level" in str(caught.value.__cause__)
+    restored = [item for item in mock_zbc.set.call_args_list if item.args[1] == 7.0]
+    assert len(restored) == 4
+
+
+def test_failed_subdivision_restore_is_raised_when_the_bake_succeeded(tmp_path) -> None:
+    bridge, mock_zbc = _bake_with_unrestorable_subdivision(tmp_path, None)
+
+    with pytest.raises(RuntimeError, match="could not restore the original subdivision level"):
+        bridge._bake_active_subtool_map("normal", str(tmp_path / "normal.tif"), 512, 512, True, 8)
+
+    assert not (tmp_path / "normal.tif").exists()

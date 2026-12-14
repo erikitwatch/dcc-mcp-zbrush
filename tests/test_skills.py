@@ -539,3 +539,26 @@ def test_bake_active_subtool_map_stops_lowering_at_the_cap(tmp_path) -> None:
     presses = [item.args[0] for item in mock_zbc.press.call_args_list]
     assert presses.count("Tool:Geometry:Lower Res") == 16
     assert presses.count("Tool:Geometry:Higher Res") == 16
+
+
+def test_bake_active_subtool_map_failed_restore_does_not_mask_the_bake_error(tmp_path) -> None:
+    mod = _load_script("zbrush-subtool", "bake_active_subtool_map.py")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    lower_res_enabled = iter((True, False))
+    mock_zbc.is_enabled.side_effect = lambda path: (
+        next(lower_res_enabled) if path == "Tool:Geometry:Lower Res" else path != "Tool:Geometry:Higher Res"
+    )
+    mock_zbc.query_mesh3d.return_value = [0.0, 0.0, 1.0, 1.0]
+    mock_zbc.get.return_value = 1.0
+
+    def press(item_path: str) -> None:
+        if item_path == "Texture:Export":
+            raise RuntimeError("export failed")
+
+    mock_zbc.press.side_effect = press
+
+    with pytest.raises(RuntimeError, match="export failed") as caught:
+        mod._bake(mock_zbc, "normal", str(tmp_path / "normal.tif"), 512, 512, True, 8)
+
+    assert "could not restore the original subdivision level" in str(caught.value.__cause__)

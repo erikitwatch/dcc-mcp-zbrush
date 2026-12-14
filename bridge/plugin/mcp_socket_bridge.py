@@ -573,9 +573,20 @@ def _bake_active_subtool_map(
     stage_path = os.path.join(directory, f".{stem}-{os.getpid()}-{time.time_ns()}{extension}")
     map_created = False
 
+    def restore(lowered: int) -> None:
+        try:
+            for _ in range(lowered):
+                if not zbc.exists("Tool:Geometry:Higher Res") or not zbc.is_enabled("Tool:Geometry:Higher Res"):
+                    raise RuntimeError("ZBrush could not restore the original subdivision level")
+                zbc.press("Tool:Geometry:Higher Res")
+        finally:
+            for item_path, value in saved_settings.items():
+                zbc.set(item_path, value)
+
     def bake_and_export() -> None:
         nonlocal map_created
         lowered = 0
+        failure: Optional[BaseException] = None
         try:
             zbc.set(map_size_control, width)
             zbc.set(map_border_control, border)
@@ -594,15 +605,16 @@ def _bake_active_subtool_map(
             zbc.set_next_filename(stage_path)
             zbc.press(controls["export"])
             map_created = True
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
             try:
-                for _ in range(lowered):
-                    if not zbc.exists("Tool:Geometry:Higher Res") or not zbc.is_enabled("Tool:Geometry:Higher Res"):
-                        raise RuntimeError("ZBrush could not restore the original subdivision level")
-                    zbc.press("Tool:Geometry:Higher Res")
-            finally:
-                for item_path, value in saved_settings.items():
-                    zbc.set(item_path, value)
+                restore(lowered)
+            except Exception as restore_error:
+                if failure is None:
+                    raise
+                raise failure from restore_error
 
     try:
         _run_quiet_ui(zbc, bake_and_export)
