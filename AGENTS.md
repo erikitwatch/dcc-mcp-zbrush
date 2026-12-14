@@ -42,7 +42,8 @@ as possible.
 - **No secrets in the repo, a PR, a log or chat.** Tunnel tokens, the Access service token `mary-zbrush-worker` and
   Worker secrets are stored only as Worker secrets or on MurryPC (decision 2).
 - **Typed tools only, remotely.** Nothing that runs arbitrary code is forwarded to the Worker's caller: no
-  `execute_python`, nothing that loads the scripting skill; file paths stay in `C:\ZBrushMCP\` (decision 3).
+  `execute_python`, nothing that loads the scripting skill; file paths stay in `C:\ZBrushMCP\` (decision 3). The
+  sidecar itself leaves `execute_python` out unless `DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON=1` (decision 5).
 - **Change through a branch and a pull request;** never push to `main`. Erik merges himself any PR that changes
   `CLAUDE.md`, anything under `.github/`, `wrangler.jsonc` or `wrangler.toml`, migrations, or upstream's agent docs
   (`llms.txt`, `docs/agent-docs.yaml`, the upstream section of this file), and any PR that is a draft or titled `[test]`.
@@ -50,7 +51,7 @@ as possible.
   back to `dcc-mcp/dcc-mcp-zbrush` only with Erik's OK (decision 1). Don't run `tools/sync_agent_docs.py`: it
   rewrites this file from `docs/agent-docs.yaml` and drops this section.
 - **Decisions are one file each in `docs/fork/decisions/`.** Take the next free number (the highest in
-  [docs/fork/decisions.md](docs/fork/decisions.md) plus one); 005 and up are open. Rebuild the index with
+  [docs/fork/decisions.md](docs/fork/decisions.md) plus one); 006 and up are open. Rebuild the index with
   `python scripts/fork/decisions_index.py`.
 
 ## Keeping ICM current (a hard rule)
