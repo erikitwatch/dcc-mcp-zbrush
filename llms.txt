@@ -81,6 +81,9 @@ Replace the URL with the instance `mcp_url` returned by `dccmcp list`.
 |DCC_MCP_GATEWAY_PORT|`9765`|Gateway election port|
 |DCC_MCP_MINIMAL|`1`|Progressive skill loading|
 |DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON|`0`|Opt in to the zbrush-execute-python skill (raw Python in ZBrush)|
+|DCC_MCP_ZBRUSH_ACK_TIMEOUT|`3`|Seconds to wait for ZBrush to acknowledge a request before reporting ZBRUSH_BLOCKED|
+|DCC_MCP_ZBRUSH_OBJ_PREFLIGHT_MAX_MB|`1024`|Largest OBJ (MB) the import face-size preflight will scan|
+|DCC_MCP_ZBRUSH_REFINE_MAX_FACES|`20000000`|Face-count ceiling a refine may reach after its Divide operations|
 
 ## Bundled skills
 

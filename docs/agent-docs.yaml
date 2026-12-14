@@ -60,6 +60,15 @@ env_vars:
   - name: DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON
     default: "0"
     purpose: "Opt in to the zbrush-execute-python skill (raw Python in ZBrush)"
+  - name: DCC_MCP_ZBRUSH_ACK_TIMEOUT
+    default: "3"
+    purpose: "Seconds to wait for ZBrush to acknowledge a request before reporting ZBRUSH_BLOCKED"
+  - name: DCC_MCP_ZBRUSH_OBJ_PREFLIGHT_MAX_MB
+    default: "1024"
+    purpose: "Largest OBJ (MB) the import face-size preflight will scan"
+  - name: DCC_MCP_ZBRUSH_REFINE_MAX_FACES
+    default: "20000000"
+    purpose: "Face-count ceiling a refine may reach after its Divide operations"
 
 skills_workflow:
   steps:
