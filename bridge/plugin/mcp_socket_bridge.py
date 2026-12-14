@@ -32,6 +32,8 @@ _UI_POLL_SECONDS = 0.02
 _REQUEST_TIMEOUT_SECONDS = 600.0
 _MAX_REQUEST_TIMEOUT_SECONDS = 3600.0
 _POLYFRAME_CONTROL = "Transform:PolyF"
+_DUPLICATE_CONTROL = "Tool:SubTool:Duplicate"
+_DELETE_SUBTOOL_CONTROL = "Tool:SubTool:Delete"
 _REQUEST_QUEUE: "queue.Queue[Dict[str, Any]]" = queue.Queue()
 _BRIDGE_THREAD: Optional[threading.Thread] = None
 _REQUEST_STATE_LOCK = threading.Lock()
@@ -947,6 +949,23 @@ def _capture_turntable(
                 os.remove(stage_path)
 
 
+def _active_mesh_is_empty(zbc: Any) -> bool:
+    try:
+        return int(zbc.query_mesh3d(0)[0]) == 0
+    except Exception:
+        return False
+
+
+def _discard_duplicate(zbc: Any, subtool_count_before: int) -> bool:
+    """Delete the subtool a failed import duplicated; True once the count is back."""
+    try:
+        if zbc.exists(_DELETE_SUBTOOL_CONTROL) and zbc.is_enabled(_DELETE_SUBTOOL_CONTROL):
+            zbc.press(_DELETE_SUBTOOL_CONTROL)
+        return int(zbc.get_subtool_count()) == subtool_count_before
+    except Exception:
+        return False
+
+
 def _import_to_scene(file_path: str) -> Dict[str, Any]:
     if not file_path:
         return {
@@ -978,31 +997,54 @@ def _import_to_scene(file_path: str) -> Dict[str, Any]:
     if preflight["oversized"]:
         return _obj_preflight_error(preflight)
     zbc = _import_zbc()
-    subtool_count_before = int(zbc.get_subtool_count())
-    duplicate_failed = False
-
-    def import_obj() -> None:
-        nonlocal duplicate_failed
-        if zbc.exists("Tool:SubTool:Duplicate") and zbc.is_enabled("Tool:SubTool:Duplicate"):
-            zbc.press("Tool:SubTool:Duplicate")
-            if int(zbc.get_subtool_count()) != subtool_count_before + 1:
-                duplicate_failed = True
-                return
-            while zbc.exists("Tool:Geometry:Lower Res") and zbc.is_enabled("Tool:Geometry:Lower Res"):
-                zbc.press("Tool:Geometry:Lower Res")
-            if zbc.exists("Tool:Geometry:Del Higher") and zbc.is_enabled("Tool:Geometry:Del Higher"):
-                zbc.press("Tool:Geometry:Del Higher")
-        zbc.set_next_filename(abs_path)
-        zbc.press("Tool:Import")
-
-    _run_quiet_ui(zbc, import_obj)
-    if duplicate_failed:
+    can_duplicate = zbc.exists(_DUPLICATE_CONTROL) and zbc.is_enabled(_DUPLICATE_CONTROL)
+    if not can_duplicate and not _active_mesh_is_empty(zbc):
         return {
             "success": False,
-            "message": "ZBrush did not create an import target subtool",
-            "error": "SUBTOOL_CREATE_FAILED",
+            "message": (
+                f"{_DUPLICATE_CONTROL} is unavailable and the active subtool has geometry; "
+                "refusing to import over it"
+            ),
+            "error": "SUBTOOL_DUPLICATE_UNAVAILABLE",
             "imported_nodes": [],
         }
+    subtool_count_before = int(zbc.get_subtool_count())
+    failure: Optional[Dict[str, Any]] = None
+
+    def import_obj() -> None:
+        nonlocal failure
+        if can_duplicate:
+            zbc.press(_DUPLICATE_CONTROL)
+            if int(zbc.get_subtool_count()) != subtool_count_before + 1:
+                failure = {
+                    "success": False,
+                    "message": "ZBrush did not create an import target subtool",
+                    "error": "SUBTOOL_CREATE_FAILED",
+                    "imported_nodes": [],
+                }
+                return
+        try:
+            if can_duplicate:
+                while zbc.exists("Tool:Geometry:Lower Res") and zbc.is_enabled("Tool:Geometry:Lower Res"):
+                    zbc.press("Tool:Geometry:Lower Res")
+                if zbc.exists("Tool:Geometry:Del Higher") and zbc.is_enabled("Tool:Geometry:Del Higher"):
+                    zbc.press("Tool:Geometry:Del Higher")
+            zbc.set_next_filename(abs_path)
+            zbc.press("Tool:Import")
+        except Exception as exc:
+            if not can_duplicate:
+                raise
+            failure = {
+                "success": False,
+                "message": f"ZBrush could not import {abs_path}: {exc}",
+                "error": "IMPORT_FAILED",
+                "imported_nodes": [],
+                "duplicate_removed": _discard_duplicate(zbc, subtool_count_before),
+            }
+
+    _run_quiet_ui(zbc, import_obj)
+    if failure is not None:
+        return failure
     subtool_count_after = int(zbc.get_subtool_count())
     active_path = str(zbc.get_active_tool_path() or "")
     subtool_name = _subtool_name(active_path)
@@ -1011,6 +1053,7 @@ def _import_to_scene(file_path: str) -> Dict[str, Any]:
         "success": True,
         "file_path": abs_path,
         "imported_nodes": imported_nodes,
+        "imported_subtool": {"index": int(zbc.get_active_subtool_index()), "name": subtool_name},
         "subtool_count_before": subtool_count_before,
         "subtool_count_after": subtool_count_after,
         "active_tool_path": active_path,

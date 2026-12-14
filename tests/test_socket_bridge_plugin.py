@@ -11,6 +11,8 @@ from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock, call
 
+import pytest
+
 
 def _load_bridge_plugin() -> ModuleType:
     path = Path(__file__).parent.parent / "bridge" / "plugin" / "mcp_socket_bridge.py"
@@ -555,12 +557,14 @@ def test_bridge_duplicates_active_subtool_before_obj_import(tmp_path) -> None:
     )
     mock_zbc.get_subtool_count.side_effect = [1, 2, 2]
     mock_zbc.get_active_tool_path.return_value = r"F:\models\asset"
+    mock_zbc.get_active_subtool_index.return_value = 1
     bridge._import_zbc = lambda: mock_zbc
 
     result = bridge._import_to_scene(str(asset_file))
 
     assert result["success"] is True
     assert result["imported_nodes"] == ["asset"]
+    assert result["imported_subtool"] == {"index": 1, "name": "asset"}
     assert (result["subtool_count_before"], result["subtool_count_after"]) == (1, 2)
     assert mock_zbc.press.call_args_list == [
         call("Tool:SubTool:Duplicate"),
@@ -603,6 +607,7 @@ def test_bridge_imports_quad_obj(tmp_path) -> None:
     )
     mock_zbc = MagicMock()
     mock_zbc.exists.return_value = False
+    mock_zbc.query_mesh3d.return_value = [0]
     mock_zbc.get_subtool_count.side_effect = [1, 1]
     mock_zbc.get_active_tool_path.return_value = "/ZBrush/quad"
     bridge._import_zbc = lambda: mock_zbc
@@ -619,6 +624,7 @@ def test_bridge_imports_into_empty_tool_without_duplicate(tmp_path) -> None:
     asset_file.write_bytes(b"obj")
     mock_zbc = MagicMock()
     mock_zbc.exists.return_value = False
+    mock_zbc.query_mesh3d.return_value = [0]
     mock_zbc.get_subtool_count.side_effect = [1, 1]
     mock_zbc.get_active_tool_path.return_value = "/ZBrush/asset"
     bridge._import_zbc = lambda: mock_zbc
@@ -760,3 +766,89 @@ def test_plugin_honours_a_larger_request_budget_within_the_cap() -> None:
     assert bridge._requested_timeout({"timeout_sec": 10**6}) == bridge._MAX_REQUEST_TIMEOUT_SECONDS
     for invalid in (True, "soon", -1, 0, float("nan"), float("inf")):
         assert bridge._requested_timeout({"timeout_sec": invalid}) == bridge._REQUEST_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize("duplicate_exists, duplicate_enabled", [(False, False), (True, False)])
+def test_bridge_refuses_to_import_over_a_mesh_when_duplicate_is_unavailable(
+    tmp_path, duplicate_exists, duplicate_enabled
+) -> None:
+    bridge = _load_bridge_plugin()
+    asset_file = tmp_path / "asset.obj"
+    asset_file.write_bytes(b"obj")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = duplicate_exists
+    mock_zbc.is_enabled.return_value = duplicate_enabled
+    mock_zbc.query_mesh3d.return_value = [1200]
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._import_to_scene(str(asset_file))
+
+    assert result["success"] is False
+    assert result["error"] == "SUBTOOL_DUPLICATE_UNAVAILABLE"
+    mock_zbc.press.assert_not_called()
+    mock_zbc.set_next_filename.assert_not_called()
+
+
+def test_bridge_refuses_to_import_when_the_mesh_cannot_be_inspected(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    asset_file = tmp_path / "asset.obj"
+    asset_file.write_bytes(b"obj")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = False
+    mock_zbc.query_mesh3d.side_effect = RuntimeError("no mesh in edit mode")
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._import_to_scene(str(asset_file))
+
+    assert result["error"] == "SUBTOOL_DUPLICATE_UNAVAILABLE"
+    mock_zbc.press.assert_not_called()
+
+
+def _failing_import_zbc(delete_enabled: bool = True) -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.side_effect = lambda path: (
+        path == "Tool:SubTool:Duplicate" or (delete_enabled and path == "Tool:SubTool:Delete")
+    )
+    counts = {"subtools": 1}
+
+    def press(path: str) -> None:
+        if path == "Tool:SubTool:Duplicate":
+            counts["subtools"] += 1
+        elif path == "Tool:SubTool:Delete":
+            counts["subtools"] -= 1
+        elif path == "Tool:Import":
+            raise RuntimeError("importer failed")
+
+    mock_zbc.press.side_effect = press
+    mock_zbc.get_subtool_count.side_effect = lambda: counts["subtools"]
+    return mock_zbc
+
+
+def test_bridge_deletes_the_duplicate_when_import_fails(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    asset_file = tmp_path / "asset.obj"
+    asset_file.write_bytes(b"obj")
+    mock_zbc = _failing_import_zbc()
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._import_to_scene(str(asset_file))
+
+    assert result["success"] is False
+    assert result["error"] == "IMPORT_FAILED"
+    assert "importer failed" in result["message"]
+    assert result["duplicate_removed"] is True
+    assert mock_zbc.press.call_args_list[-1] == call("Tool:SubTool:Delete")
+    assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
+
+
+def test_bridge_reports_a_duplicate_it_could_not_delete(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    asset_file = tmp_path / "asset.obj"
+    asset_file.write_bytes(b"obj")
+    bridge._import_zbc = lambda: _failing_import_zbc(delete_enabled=False)
+
+    result = bridge._import_to_scene(str(asset_file))
+
+    assert result["error"] == "IMPORT_FAILED"
+    assert result["duplicate_removed"] is False
