@@ -35,7 +35,24 @@ def _failure(message: str, error: str, **context) -> dict:
     return {"success": False, "message": message, "error": error, **context}
 
 
-def _bake(zbc, map_type: str, output_path: str, width: int, height: int, smooth: bool, border: int) -> dict:
+def _output_exists(abs_path: str) -> dict:
+    return _failure(
+        f"Output already exists: {abs_path}. Pass overwrite=true to replace it.",
+        "OUTPUT_EXISTS",
+        output_path=abs_path,
+    )
+
+
+def _bake(
+    zbc,
+    map_type: str,
+    output_path: str,
+    width: int,
+    height: int,
+    smooth: bool,
+    border: int,
+    overwrite: bool = False,
+) -> dict:
     normalized_type = map_type.strip().lower()
     if normalized_type not in _SUPPORTED_MAP_TYPES:
         return _failure(
@@ -60,6 +77,8 @@ def _bake(zbc, map_type: str, output_path: str, width: int, height: int, smooth:
             "OUTPUT_DIR_MISSING",
             output_path=abs_path,
         )
+    if os.path.exists(abs_path) and not overwrite:
+        return _output_exists(abs_path)
     if width != height:
         return _failure(
             "ZBrush native map baking requires equal width and height",
@@ -142,6 +161,8 @@ def _bake(zbc, map_type: str, output_path: str, width: int, height: int, smooth:
             )
         if not os.path.isfile(stage_path) or os.path.getsize(stage_path) == 0:
             raise RuntimeError("ZBrush did not export a non-empty baked map")
+        if os.path.exists(abs_path) and not overwrite:
+            return _output_exists(abs_path)
         os.replace(stage_path, abs_path)
         return {
             "map_type": normalized_type,
@@ -167,12 +188,13 @@ def bake_active_subtool_map(
     height: int = 2048,
     smooth: bool = True,
     border: int = 8,
+    overwrite: bool = False,
     **kwargs,
 ) -> dict:
     from dcc_mcp_zbrush._skill_host import run_in_zbrush  # noqa: PLC0415
 
     payload = run_in_zbrush(
-        lambda zbc: _bake(zbc, map_type, output_path, width, height, smooth, border),
+        lambda zbc: _bake(zbc, map_type, output_path, width, height, smooth, border, overwrite),
         "bake_active_subtool_map",
         allow_domain_failure=True,
         map_type=map_type,
@@ -181,13 +203,18 @@ def bake_active_subtool_map(
         height=height,
         smooth=smooth,
         border=border,
+        overwrite=overwrite,
     )
     if payload.get("success") is False:
         context = {key: value for key, value in payload.items() if key not in {"success", "message", "error"}}
         return zb_error(
             payload.get("message", "Map bake failed"),
             payload.get("error", "BAKE_FAILED"),
-            prompt="Ensure the active mesh has UVs and more than one subdivision level before retrying.",
+            prompt=(
+                "Pass overwrite=true to replace the existing file."
+                if payload.get("error") == "OUTPUT_EXISTS"
+                else "Ensure the active mesh has UVs and more than one subdivision level before retrying."
+            ),
             **context,
         )
     return zb_success(

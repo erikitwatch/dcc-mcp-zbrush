@@ -136,6 +136,7 @@ def _handle_zbrush_request(method: Any, params: Dict[str, Any], req_id: Any) -> 
                 int(params.get("height", 2048)),
                 bool(params.get("smooth", True)),
                 int(params.get("border", 8)),
+                bool(params.get("overwrite", False)),
             )
         elif method == "create_wrinkle_brush":
             result = _create_wrinkle_brush(str(params.get("output_path", "")))
@@ -462,6 +463,15 @@ def _inspect_active_mesh() -> Dict[str, Any]:
     }
 
 
+def _output_exists_error(abs_path: str) -> Dict[str, Any]:
+    return {
+        "success": False,
+        "message": f"Output already exists: {abs_path}. Pass overwrite=true to replace it.",
+        "error": "OUTPUT_EXISTS",
+        "output_path": abs_path,
+    }
+
+
 def _bake_active_subtool_map(
     map_type: str,
     output_path: str,
@@ -469,6 +479,7 @@ def _bake_active_subtool_map(
     height: int,
     smooth: bool,
     border: int,
+    overwrite: bool = False,
 ) -> Dict[str, Any]:
     normalized_type = map_type.strip().lower()
     if normalized_type not in {"normal", "displacement"}:
@@ -497,6 +508,8 @@ def _bake_active_subtool_map(
             "error": "OUTPUT_DIR_MISSING",
             "output_path": abs_path,
         }
+    if os.path.exists(abs_path) and not overwrite:
+        return _output_exists_error(abs_path)
     if width != height:
         return {
             "success": False,
@@ -601,6 +614,8 @@ def _bake_active_subtool_map(
             }
         if not os.path.isfile(stage_path) or os.path.getsize(stage_path) == 0:
             raise RuntimeError("ZBrush did not export a non-empty baked map")
+        if os.path.exists(abs_path) and not overwrite:
+            return _output_exists_error(abs_path)
         os.replace(stage_path, abs_path)
         return {
             "map_type": normalized_type,

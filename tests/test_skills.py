@@ -478,3 +478,48 @@ def test_run_in_zbrush_forwards_a_bridge_timeout() -> None:
         bridge.call.assert_called_with("capture_turntable", timeout=900.0, prefix="a")
         run_in_zbrush(lambda _zbc: {}, "get_scene_info")
         bridge.call.assert_called_with("get_scene_info")
+
+
+def test_bake_tool_schema_exposes_overwrite_defaulting_to_false() -> None:
+    data = yaml.safe_load((_SKILLS_ROOT / "zbrush-subtool" / "tools.yaml").read_text(encoding="utf-8"))
+    bake = next(tool for tool in data["tools"] if tool["name"] == "bake_active_subtool_map")
+
+    assert bake["input_schema"]["properties"]["overwrite"] == {
+        "type": "boolean",
+        "default": False,
+        "description": "Replace an existing file at output_path. Off by default.",
+    }
+    assert "overwrite" not in bake["input_schema"].get("required", [])
+
+
+def test_bake_active_subtool_map_refuses_an_existing_output_unless_overwrite(tmp_path) -> None:
+    mod = _load_script("zbrush-subtool", "bake_active_subtool_map.py")
+    output_path = tmp_path / "normal.tif"
+    output_path.write_bytes(b"original")
+    mock_zbc = MagicMock()
+
+    with patch(
+        "dcc_mcp_zbrush._skill_host.run_in_zbrush",
+        lambda embedded, *_a, **_k: embedded(mock_zbc),
+    ):
+        result = mod.bake_active_subtool_map(map_type="normal", output_path=str(output_path))
+
+    assert result["success"] is False
+    assert result["error"] == "OUTPUT_EXISTS"
+    assert output_path.read_bytes() == b"original"
+    mock_zbc.press.assert_not_called()
+
+
+def test_bake_active_subtool_map_forwards_overwrite_to_the_bridge(tmp_path) -> None:
+    mod = _load_script("zbrush-subtool", "bake_active_subtool_map.py")
+    seen: dict = {}
+
+    def run(_embedded, method, **kwargs):
+        seen.update(method=method, **kwargs)
+        return {"map_type": "normal", "output_path": kwargs["output_path"]}
+
+    with patch("dcc_mcp_zbrush._skill_host.run_in_zbrush", run):
+        mod.bake_active_subtool_map(map_type="normal", output_path=str(tmp_path / "n.tif"), overwrite=True)
+        assert seen["overwrite"] is True
+        mod.bake_active_subtool_map(map_type="normal", output_path=str(tmp_path / "n.tif"))
+        assert seen["overwrite"] is False

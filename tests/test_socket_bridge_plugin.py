@@ -1031,3 +1031,83 @@ def test_client_keeps_the_plugin_traceback(monkeypatch) -> None:
         bridge.call("get_scene_info")
 
     assert "RuntimeError: boom" in caught.value.data["traceback"]
+
+
+def _bake_zbc(content: bytes = b"new-map") -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.side_effect = lambda path: path != "Tool:Geometry:Lower Res"
+    mock_zbc.query_mesh3d.return_value = [0.0, 0.0, 1.0, 1.0]
+    mock_zbc.get.return_value = 1.0
+    state: dict[str, str] = {}
+    mock_zbc.set_next_filename.side_effect = lambda path: state.update(path=path)
+
+    def press(item_path: str) -> None:
+        if item_path == "Texture:Export":
+            Path(state["path"]).write_bytes(content)
+
+    mock_zbc.press.side_effect = press
+    return mock_zbc
+
+
+def test_bake_refuses_to_replace_an_existing_output_by_default(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "normal.tif"
+    output_path.write_bytes(b"original")
+    mock_zbc = _bake_zbc()
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._bake_active_subtool_map("normal", str(output_path), 512, 512, True, 8)
+
+    assert result["success"] is False
+    assert result["error"] == "OUTPUT_EXISTS"
+    assert output_path.read_bytes() == b"original"
+    mock_zbc.press.assert_not_called()
+
+
+def test_bake_replaces_an_existing_output_when_overwrite_is_true(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "normal.tif"
+    output_path.write_bytes(b"original")
+    bridge._import_zbc = lambda: _bake_zbc()
+
+    result = bridge._bake_active_subtool_map("normal", str(output_path), 512, 512, True, 8, True)
+
+    assert result["output_path"] == str(output_path)
+    assert output_path.read_bytes() == b"new-map"
+    assert [item.name for item in tmp_path.iterdir()] == ["normal.tif"]
+
+
+def test_bake_does_not_replace_a_file_that_appears_during_the_bake(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "normal.tif"
+    mock_zbc = _bake_zbc()
+    export = mock_zbc.press.side_effect
+
+    def press(item_path: str) -> None:
+        export(item_path)
+        if item_path == "Texture:Export":
+            output_path.write_bytes(b"raced")
+
+    mock_zbc.press.side_effect = press
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._bake_active_subtool_map("normal", str(output_path), 512, 512, True, 8)
+
+    assert result["error"] == "OUTPUT_EXISTS"
+    assert output_path.read_bytes() == b"raced"
+    assert [item.name for item in tmp_path.iterdir()] == ["normal.tif"]
+
+
+def test_bake_dispatch_passes_overwrite_through(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "normal.tif"
+    output_path.write_bytes(b"original")
+    bridge._import_zbc = lambda: _bake_zbc()
+    params = {"map_type": "normal", "output_path": str(output_path), "width": 512, "height": 512}
+
+    refused = bridge._handle_zbrush_request("bake_active_subtool_map", params, 1)
+    replaced = bridge._handle_zbrush_request("bake_active_subtool_map", {**params, "overwrite": True}, 2)
+
+    assert refused["result"]["error"] == "OUTPUT_EXISTS"
+    assert replaced["result"]["bytes"] == len(b"new-map")

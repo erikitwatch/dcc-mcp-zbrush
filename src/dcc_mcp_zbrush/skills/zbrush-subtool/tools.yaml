@@ -143,7 +143,8 @@ tools:
     description: >-
       Create and atomically export one normal or displacement map from the
       active subtool. Requires usable UVs, writes TIFF, suppresses scripted
-      action feedback, and fails without replacing an existing output.
+      action feedback, and fails without replacing an existing output unless
+      overwrite is true.
     source_file: scripts/bake_active_subtool_map.py
     execution: sync
     job_strategy: monolithic
@@ -188,6 +189,10 @@ tools:
           maximum: 16
           default: 8
           description: UV seam padding in pixels.
+        overwrite:
+          type: boolean
+          default: false
+          description: Replace an existing file at output_path. Off by default.
     next-tools:
       on-success:
         - zbrush_interchange__export_active_subtool_obj
