@@ -15,12 +15,24 @@ ZBRUSH_INFO_EDITION = 1
 ZBRUSH_EDITIONS = {0: "demo", 1: "beta", 2: "full"}
 
 
+_zbrush_available = False
+
+
 def is_zbrush_available() -> bool:
-    """Return True when ``zbrush.commands`` can be imported (inside ZBrush)."""
+    """Return True when ``zbrush.commands`` can be imported (inside ZBrush).
+
+    Once the import succeeds the answer is kept for the life of the process, so
+    repeated tool calls do not redo the import machinery. A failed import is
+    retried, because the module may appear later.
+    """
+    global _zbrush_available  # noqa: PLW0603
+    if _zbrush_available:
+        return True
     try:
         import zbrush.commands  # noqa: F401, PLC0415
     except ImportError:
         return False
+    _zbrush_available = True
     return True
 
 
