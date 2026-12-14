@@ -8,8 +8,7 @@ The catalog. It points and holds no content; open only the document your task ne
 | ----------------------------------------- | ----------------------- | -------------------------------------------------------------------- |
 | [handoff.md](handoff.md)                  | status                  | starting, or asked where things stand, what's next, what waits on Erik |
 | [log/2026-12-14.md](log/2026-12-14.md)    | record                  | asking what happened when                                            |
-| [decisions.md](decisions.md)              | rules (settled choices) | the generated index of `decisions/`, one file each                   |
-| [decisions/](decisions/001-fork-dcc-mcp-zbrush-for-marys-zbrush-mcp.md) | rules | reading or reversing a choice: why this fork, the tunnel, typed tools only |
+| [decisions.md](decisions.md)              | rules (settled choices) | reading or reversing a choice: the generated index, then one file in `decisions/` |
 
 Added by the Worker PR: `worker/CONTEXT.md` (the Cloudflare Worker) and `docs/mary-pc-setup.md` (setting up MurryPC).
 

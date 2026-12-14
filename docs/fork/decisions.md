@@ -10,3 +10,4 @@ One file per decision in [decisions/](decisions/). Take the next free number for
 | 1 | [Fork dcc-mcp-zbrush for Mary's ZBrush MCP](decisions/001-fork-dcc-mcp-zbrush-for-marys-zbrush-mcp.md) | Dec 2026 |
 | 2 | [Remote access goes through a Cloudflare Tunnel to a Worker](decisions/002-remote-access-through-a-cloudflare-tunnel.md) | Dec 2026 |
 | 3 | [The Worker forwards typed tools only; no execute_python](decisions/003-typed-tools-only-no-execute-python.md) | Dec 2026 |
+| 4 | [The fork is organized for agents by ICM](decisions/004-the-fork-is-organized-for-agents-by-icm.md) | Dec 2026 |

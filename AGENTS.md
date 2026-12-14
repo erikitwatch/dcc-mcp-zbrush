@@ -1,6 +1,6 @@
 # AGENTS.md — dcc-mcp-zbrush (Erik's fork): entry file for every agent
 
-This is the entry file (ICM, [decision 1](docs/fork/decisions/001-fork-dcc-mcp-zbrush-for-marys-zbrush-mcp.md)).
+This is the entry file (ICM, [decision 4](docs/fork/decisions/004-the-fork-is-organized-for-agents-by-icm.md)).
 `CLAUDE.md` only points here. It runs past ICM's ~60 lines because the upstream agent notes must stay below,
 unchanged, so merges from upstream stay easy. Everything above that section is the fork's.
 
@@ -44,13 +44,13 @@ as possible.
 - **Typed tools only, remotely.** Nothing that runs arbitrary code is forwarded to the Worker's caller: no
   `execute_python`, nothing that loads the scripting skill; file paths stay in `C:\ZBrushMCP\` (decision 3).
 - **Change through a branch and a pull request;** never push to `main`. Erik merges himself any PR that changes
-  `CLAUDE.md`, anything under `.github/`, `wrangler.jsonc` or `wrangler.toml`, migrations, or an
-  upstream-shared file, and any PR that is a draft or titled `[test]`.
+  `CLAUDE.md`, anything under `.github/`, `wrangler.jsonc` or `wrangler.toml`, migrations, or upstream's agent docs
+  (`llms.txt`, `docs/agent-docs.yaml`, the upstream section of this file), and any PR that is a draft or titled `[test]`.
 - **Keep upstream mergeable.** Don't reformat, rename or move upstream files; add fork files beside them. Offer a fix
   back to `dcc-mcp/dcc-mcp-zbrush` only with Erik's OK (decision 1). Don't run `tools/sync_agent_docs.py`: it
   rewrites this file from `docs/agent-docs.yaml` and drops this section.
 - **Decisions are one file each in `docs/fork/decisions/`.** Take the next free number (the highest in
-  [docs/fork/decisions.md](docs/fork/decisions.md) plus one); 004 and up are open. Rebuild the index with
+  [docs/fork/decisions.md](docs/fork/decisions.md) plus one); 005 and up are open. Rebuild the index with
   `python scripts/fork/decisions_index.py`.
 
 ## Keeping ICM current (a hard rule)

@@ -83,6 +83,9 @@ def looks_like_path(s):
 
 def main():
     args, skip, graph_out, only = sys.argv[1:], set(SKIP), None, []
+    for flag in ("--only", "--skip", "--graph"):
+        if flag in args and args.index(flag) + 1 >= len(args):
+            sys.exit(f"usage: links.py [ROOT] [--skip FOLDER ...] [--only PATH ...] [--graph FILE] ({flag} needs a value)")
     while "--only" in args:
         i = args.index("--only")
         only.append(args[i + 1].strip("/"))
