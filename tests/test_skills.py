@@ -331,11 +331,15 @@ def test_load_wrinkle_brush_reapplies_global_draw_settings(tmp_path) -> None:
     assert call("Draw:Focal Shift", -70.0) in mock_zbc.set.call_args_list
 
 
+def _polyframe_sets(mock_zbc: MagicMock) -> list:
+    return [item for item in mock_zbc.set.call_args_list if item.args[0] == "Transform:PolyF"]
+
+
 def test_capture_turntable_exports_frames_and_restores_transform(tmp_path) -> None:
     mod = _load_script("zbrush-viewport", "capture_turntable.py")
     mock_zbc = MagicMock()
     mock_zbc.exists.return_value = True
-    mock_zbc.get.return_value = 1
+    mock_zbc.get.side_effect = lambda item_path: 0 if item_path == "Transform:PolyF" else 1
     base_transform = [480.0, 360.0, 0.0, 300.0, 300.0, 300.0, 5.0, 10.0, 175.0]
     mock_zbc.get_transform.return_value = base_transform
     state: dict[str, str] = {}
@@ -362,8 +366,8 @@ def test_capture_turntable_exports_frames_and_restores_transform(tmp_path) -> No
     assert (tmp_path / "dragon-000.psd").read_bytes() == b"psd"
     assert (tmp_path / "dragon-001.psd").read_bytes() == b"psd"
     assert mock_zbc.set_transform.call_args_list[-1] == call(*base_transform)
-    assert [item.args[0] for item in mock_zbc.press_key.call_args_list] == ["SHIFT+F", "SHIFT+F"]
-    assert all(callable(item.args[1]) for item in mock_zbc.press_key.call_args_list)
+    assert _polyframe_sets(mock_zbc) == [call("Transform:PolyF", 1), call("Transform:PolyF", 0)]
+    mock_zbc.press_key.assert_not_called()
     assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
 
 
@@ -388,6 +392,7 @@ def test_capture_turntable_restores_polyframe_after_export_failure(tmp_path) -> 
     mod = _load_script("zbrush-viewport", "capture_turntable.py")
     mock_zbc = MagicMock()
     mock_zbc.exists.return_value = True
+    mock_zbc.get.side_effect = lambda item_path: 0 if item_path == "Transform:PolyF" else 1
     base_transform = [480.0, 360.0, 0.0, 300.0, 300.0, 300.0, 5.0, 10.0, 175.0]
     mock_zbc.get_transform.return_value = base_transform
 
@@ -395,4 +400,81 @@ def test_capture_turntable_restores_polyframe_after_export_failure(tmp_path) -> 
         mod._capture(mock_zbc, str(tmp_path), [0.0], "dragon", False, True)
 
     assert mock_zbc.set_transform.call_args_list[-1] == call(*base_transform)
-    assert [item.args[0] for item in mock_zbc.press_key.call_args_list] == ["SHIFT+F", "SHIFT+F"]
+    assert _polyframe_sets(mock_zbc) == [call("Transform:PolyF", 1), call("Transform:PolyF", 0)]
+    mock_zbc.press_key.assert_not_called()
+
+
+def test_capture_turntable_keeps_polyframe_that_was_already_on(tmp_path) -> None:
+    mod = _load_script("zbrush-viewport", "capture_turntable.py")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.get.return_value = 1
+    mock_zbc.get_transform.return_value = [0.0] * 9
+
+    with pytest.raises(RuntimeError, match="did not export"):
+        mod._capture(mock_zbc, str(tmp_path), [0.0], "dragon", False, True)
+
+    assert _polyframe_sets(mock_zbc) == [call("Transform:PolyF", 1), call("Transform:PolyF", 1)]
+
+
+def test_capture_turntable_never_touches_polyframe_when_not_requested(tmp_path) -> None:
+    mod = _load_script("zbrush-viewport", "capture_turntable.py")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.get.return_value = 1
+    mock_zbc.get_transform.return_value = [0.0] * 9
+
+    with pytest.raises(RuntimeError, match="did not export"):
+        mod._capture(mock_zbc, str(tmp_path), [0.0], "dragon", False, False)
+
+    assert _polyframe_sets(mock_zbc) == []
+    mock_zbc.press_key.assert_not_called()
+
+
+def test_capture_turntable_requires_the_polyframe_control(tmp_path) -> None:
+    mod = _load_script("zbrush-viewport", "capture_turntable.py")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.side_effect = lambda item_path: item_path != "Transform:PolyF"
+
+    with pytest.raises(RuntimeError, match="Transform:PolyF"):
+        mod._capture(mock_zbc, str(tmp_path), [0.0], "dragon", False, True)
+
+    mock_zbc.press_key.assert_not_called()
+    mock_zbc.set_transform.assert_not_called()
+
+
+def test_capture_turntable_timeout_scales_with_frame_count() -> None:
+    mod = _load_script("zbrush-viewport", "capture_turntable.py")
+    assert mod._frame_timeout(1) == 60.0
+    assert mod._frame_timeout(12) == 180.0
+    assert mod._frame_timeout(72) == 1080.0
+
+
+def test_capture_turntable_passes_the_scaled_timeout_to_the_bridge(tmp_path) -> None:
+    mod = _load_script("zbrush-viewport", "capture_turntable.py")
+    seen: dict = {}
+
+    def run(_embedded, method, **kwargs):
+        seen.update(method=method, **kwargs)
+        return {"frames": [], "output_dir": str(tmp_path)}
+
+    with patch("dcc_mcp_zbrush._skill_host.run_in_zbrush", run):
+        mod.capture_turntable(output_dir=str(tmp_path), angles=list(range(72)))
+
+    assert seen["method"] == "capture_turntable"
+    assert seen["bridge_timeout"] == 1080.0
+
+
+def test_run_in_zbrush_forwards_a_bridge_timeout() -> None:
+    from dcc_mcp_zbrush._skill_host import run_in_zbrush
+
+    bridge = MagicMock()
+    bridge.call.return_value = {"ok": True}
+    with (
+        patch("dcc_mcp_zbrush._version_probe.is_zbrush_available", return_value=False),
+        patch("dcc_mcp_zbrush.api.get_bridge", return_value=bridge),
+    ):
+        run_in_zbrush(lambda _zbc: {}, "capture_turntable", bridge_timeout=900.0, prefix="a")
+        bridge.call.assert_called_with("capture_turntable", timeout=900.0, prefix="a")
+        run_in_zbrush(lambda _zbc: {}, "get_scene_info")
+        bridge.call.assert_called_with("get_scene_info")

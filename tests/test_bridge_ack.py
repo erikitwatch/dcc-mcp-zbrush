@@ -194,3 +194,19 @@ def test_plugin_drops_a_request_read_after_the_ack_window() -> None:
 def test_plugin_ping_advertises_acknowledgements() -> None:
     plugin = _load_bridge_plugin()
     assert plugin._handle_request({"id": 1, "method": "ping"})["result"]["ack"] is True
+
+
+def test_call_timeout_extends_the_client_wait_and_is_sent_to_the_plugin() -> None:
+    seen: list[dict] = []
+
+    def reply(conn: socket.socket) -> None:
+        seen.append(_read_request(conn))
+        conn.sendall(_RESULT)
+
+    with _server(reply) as port:
+        bridge = SocketBridge(port=port, timeout=5)
+        assert bridge.call("capture_turntable", timeout=1080) == {"ok": True}
+
+    assert seen[0]["timeout_sec"] == 1080.0
+    assert seen[0]["deadline_unix_ms"] > (time.time() + 1000) * 1000
+    assert "timeout" not in seen[0]["params"]

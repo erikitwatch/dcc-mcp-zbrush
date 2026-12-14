@@ -30,6 +30,8 @@ _ZBRUSH_REQUEST_LOCK = threading.Lock()
 _CLIENT_READ_SECONDS = 1.0
 _UI_POLL_SECONDS = 0.02
 _REQUEST_TIMEOUT_SECONDS = 600.0
+_MAX_REQUEST_TIMEOUT_SECONDS = 3600.0
+_POLYFRAME_CONTROL = "Transform:PolyF"
 _REQUEST_QUEUE: "queue.Queue[Dict[str, Any]]" = queue.Queue()
 _BRIDGE_THREAD: Optional[threading.Thread] = None
 _REQUEST_STATE_LOCK = threading.Lock()
@@ -880,6 +882,8 @@ def _capture_turntable(
     required = ["Document:Export", "Transform:Edit"]
     if bpr_render:
         required.append("Render:BPR")
+    if polyframe:
+        required.append(_POLYFRAME_CONTROL)
     _require_controls(zbc, *required)
     if not bool(zbc.get("Transform:Edit")):
         return {
@@ -892,13 +896,13 @@ def _capture_turntable(
         raise RuntimeError("ZBrush returned an invalid tool transform")
 
     staged: list[tuple[str, str, float]] = []
-    polyframe_toggled = False
+    original_polyframe = None
     try:
         with _quiet_ui_actions(zbc):
             try:
                 if polyframe:
-                    zbc.press_key("SHIFT+F", lambda: None)
-                    polyframe_toggled = True
+                    original_polyframe = int(bool(zbc.get(_POLYFRAME_CONTROL)))
+                    zbc.set(_POLYFRAME_CONTROL, 1)
                 for index, angle in enumerate(normalized_angles):
                     zbc.set_transform(
                         x_rotate=base_transform[6],
@@ -922,8 +926,8 @@ def _capture_turntable(
                 try:
                     zbc.set_transform(*base_transform)
                 finally:
-                    if polyframe_toggled:
-                        zbc.press_key("SHIFT+F", lambda: None)
+                    if original_polyframe is not None:
+                        zbc.set(_POLYFRAME_CONTROL, original_polyframe)
                 zbc.update(redraw_ui=True)
 
         frames = []
@@ -1088,13 +1092,21 @@ def _expired_response(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _requested_timeout(payload: Dict[str, Any]) -> float:
+    """Host budget for a request: the client's ``timeout_sec`` when valid, else the default."""
+    value = payload.get("timeout_sec")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return _REQUEST_TIMEOUT_SECONDS
+    return min(float(value), _MAX_REQUEST_TIMEOUT_SECONDS)
+
+
 def _dispatch_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Queue host work with a deadline; never start a request after it expires."""
     global _ACTIVE_REQUEST
 
     # The sidecar and plugin normally share a machine (and wall clock). Carry
     # expiry across the TCP accept backlog, then use monotonic time locally.
-    remaining = _REQUEST_TIMEOUT_SECONDS
+    remaining = _requested_timeout(payload)
     wire_deadline = payload.get("deadline_unix_ms")
     if wire_deadline is not None:
         try:

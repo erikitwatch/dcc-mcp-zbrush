@@ -668,7 +668,7 @@ def test_bridge_captures_turntable_and_restores_transform(tmp_path) -> None:
     bridge = _load_bridge_plugin()
     mock_zbc = MagicMock()
     mock_zbc.exists.return_value = True
-    mock_zbc.get.return_value = 1
+    mock_zbc.get.side_effect = lambda item_path: 0 if item_path == "Transform:PolyF" else 1
     base_transform = [480.0, 360.0, 0.0, 300.0, 300.0, 300.0, 5.0, 10.0, 175.0]
     mock_zbc.get_transform.return_value = base_transform
     state: dict[str, str] = {}
@@ -697,8 +697,9 @@ def test_bridge_captures_turntable_and_restores_transform(tmp_path) -> None:
     assert (tmp_path / "dragon-000.psd").read_bytes() == b"psd"
     assert (tmp_path / "dragon-001.psd").read_bytes() == b"psd"
     assert mock_zbc.set_transform.call_args_list[-1] == call(*base_transform)
-    assert [item.args[0] for item in mock_zbc.press_key.call_args_list] == ["SHIFT+F", "SHIFT+F"]
-    assert all(callable(item.args[1]) for item in mock_zbc.press_key.call_args_list)
+    polyframe_sets = [item for item in mock_zbc.set.call_args_list if item.args[0] == "Transform:PolyF"]
+    assert polyframe_sets == [call("Transform:PolyF", 1), call("Transform:PolyF", 0)]
+    mock_zbc.press_key.assert_not_called()
     assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
 
 
@@ -714,3 +715,48 @@ def test_bridge_rejects_turntable_capture_outside_edit_mode(tmp_path) -> None:
     assert result["error"] == "EDIT_MODE_REQUIRED"
     mock_zbc.get_transform.assert_not_called()
     mock_zbc.set_next_filename.assert_not_called()
+
+
+def test_bridge_restores_polyframe_that_was_already_on(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.get.return_value = 1
+    mock_zbc.get_transform.return_value = [0.0] * 9
+    bridge._import_zbc = lambda: mock_zbc
+
+    response = bridge._handle_zbrush_request(
+        "capture_turntable",
+        {"output_dir": str(tmp_path), "angles": [0], "prefix": "dragon", "bpr_render": False, "polyframe": True},
+        47,
+    )
+
+    assert response["error"]["code"] == -32000
+    polyframe_sets = [item for item in mock_zbc.set.call_args_list if item.args[0] == "Transform:PolyF"]
+    assert polyframe_sets == [call("Transform:PolyF", 1), call("Transform:PolyF", 1)]
+    mock_zbc.press_key.assert_not_called()
+
+
+def test_bridge_refuses_polyframe_capture_without_the_control(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    mock_zbc = MagicMock()
+    mock_zbc.exists.side_effect = lambda item_path: item_path != "Transform:PolyF"
+    bridge._import_zbc = lambda: mock_zbc
+
+    response = bridge._handle_zbrush_request(
+        "capture_turntable",
+        {"output_dir": str(tmp_path), "angles": [0], "prefix": "dragon", "bpr_render": False, "polyframe": True},
+        48,
+    )
+
+    assert "Transform:PolyF" in response["error"]["message"]
+    mock_zbc.press_key.assert_not_called()
+
+
+def test_plugin_honours_a_larger_request_budget_within_the_cap() -> None:
+    bridge = _load_bridge_plugin()
+    assert bridge._requested_timeout({}) == bridge._REQUEST_TIMEOUT_SECONDS
+    assert bridge._requested_timeout({"timeout_sec": 1080}) == 1080.0
+    assert bridge._requested_timeout({"timeout_sec": 10**6}) == bridge._MAX_REQUEST_TIMEOUT_SECONDS
+    for invalid in (True, "soon", -1, 0, float("nan"), float("inf")):
+        assert bridge._requested_timeout({"timeout_sec": invalid}) == bridge._REQUEST_TIMEOUT_SECONDS
