@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from typing import Optional
 
 from dcc_mcp_core.skill import skill_entry
 
@@ -12,6 +13,7 @@ from dcc_mcp_zbrush.api import with_zbrush, zb_error, zb_success
 
 _SUPPORTED_MAP_TYPES = {"normal", "displacement"}
 _SUPPORTED_EXTENSIONS = {".tif", ".tiff"}
+_MAX_LOWER_RES_STEPS = 16
 _MAP_SIZE_CONTROL = "Tool:UV Map:UV Map Size"
 _MAP_BORDER_CONTROL = "Tool:UV Map:UV Map Border"
 _MAP_CONTROLS = {
@@ -35,7 +37,24 @@ def _failure(message: str, error: str, **context) -> dict:
     return {"success": False, "message": message, "error": error, **context}
 
 
-def _bake(zbc, map_type: str, output_path: str, width: int, height: int, smooth: bool, border: int) -> dict:
+def _output_exists(abs_path: str) -> dict:
+    return _failure(
+        f"Output already exists: {abs_path}. Pass overwrite=true to replace it.",
+        "OUTPUT_EXISTS",
+        output_path=abs_path,
+    )
+
+
+def _bake(
+    zbc,
+    map_type: str,
+    output_path: str,
+    width: int,
+    height: int,
+    smooth: bool,
+    border: int,
+    overwrite: bool = False,
+) -> dict:
     normalized_type = map_type.strip().lower()
     if normalized_type not in _SUPPORTED_MAP_TYPES:
         return _failure(
@@ -60,6 +79,8 @@ def _bake(zbc, map_type: str, output_path: str, width: int, height: int, smooth:
             "OUTPUT_DIR_MISSING",
             output_path=abs_path,
         )
+    if os.path.exists(abs_path) and not overwrite:
+        return _output_exists(abs_path)
     if width != height:
         return _failure(
             "ZBrush native map baking requires equal width and height",
@@ -101,9 +122,20 @@ def _bake(zbc, map_type: str, output_path: str, width: int, height: int, smooth:
     stage_path = os.path.join(directory, f".{stem}-{os.getpid()}-{time.time_ns()}{extension}")
     map_created = False
 
+    def restore(lowered: int) -> None:
+        try:
+            for _ in range(lowered):
+                if not zbc.exists("Tool:Geometry:Higher Res") or not zbc.is_enabled("Tool:Geometry:Higher Res"):
+                    raise RuntimeError("ZBrush could not restore the original subdivision level")
+                zbc.press("Tool:Geometry:Higher Res")
+        finally:
+            for item_path, value in saved_settings.items():
+                zbc.set(item_path, value)
+
     def bake_and_export() -> None:
         nonlocal map_created
         lowered = 0
+        failure: Optional[BaseException] = None
         try:
             zbc.set(_MAP_SIZE_CONTROL, width)
             zbc.set(_MAP_BORDER_CONTROL, border)
@@ -111,6 +143,8 @@ def _bake(zbc, map_type: str, output_path: str, width: int, height: int, smooth:
             if tangent_control:
                 zbc.set(tangent_control, 1)
             while zbc.exists("Tool:Geometry:Lower Res") and zbc.is_enabled("Tool:Geometry:Lower Res"):
+                if lowered >= _MAX_LOWER_RES_STEPS:
+                    raise RuntimeError(f"Lower Res did not finish after {_MAX_LOWER_RES_STEPS} presses")
                 zbc.press("Tool:Geometry:Lower Res")
                 lowered += 1
             zbc.press(controls["create"])
@@ -120,15 +154,16 @@ def _bake(zbc, map_type: str, output_path: str, width: int, height: int, smooth:
             zbc.set_next_filename(stage_path)
             zbc.press(controls["export"])
             map_created = True
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
             try:
-                for _ in range(lowered):
-                    if not zbc.exists("Tool:Geometry:Higher Res") or not zbc.is_enabled("Tool:Geometry:Higher Res"):
-                        raise RuntimeError("ZBrush could not restore the original subdivision level")
-                    zbc.press("Tool:Geometry:Higher Res")
-            finally:
-                for item_path, value in saved_settings.items():
-                    zbc.set(item_path, value)
+                restore(lowered)
+            except Exception as restore_error:
+                if failure is None:
+                    raise
+                raise failure from restore_error
 
     try:
         run_quiet_ui(zbc, bake_and_export)
@@ -142,6 +177,8 @@ def _bake(zbc, map_type: str, output_path: str, width: int, height: int, smooth:
             )
         if not os.path.isfile(stage_path) or os.path.getsize(stage_path) == 0:
             raise RuntimeError("ZBrush did not export a non-empty baked map")
+        if os.path.exists(abs_path) and not overwrite:
+            return _output_exists(abs_path)
         os.replace(stage_path, abs_path)
         return {
             "map_type": normalized_type,
@@ -167,12 +204,13 @@ def bake_active_subtool_map(
     height: int = 2048,
     smooth: bool = True,
     border: int = 8,
+    overwrite: bool = False,
     **kwargs,
 ) -> dict:
     from dcc_mcp_zbrush._skill_host import run_in_zbrush  # noqa: PLC0415
 
     payload = run_in_zbrush(
-        lambda zbc: _bake(zbc, map_type, output_path, width, height, smooth, border),
+        lambda zbc: _bake(zbc, map_type, output_path, width, height, smooth, border, overwrite),
         "bake_active_subtool_map",
         allow_domain_failure=True,
         map_type=map_type,
@@ -181,13 +219,18 @@ def bake_active_subtool_map(
         height=height,
         smooth=smooth,
         border=border,
+        overwrite=overwrite,
     )
     if payload.get("success") is False:
         context = {key: value for key, value in payload.items() if key not in {"success", "message", "error"}}
         return zb_error(
             payload.get("message", "Map bake failed"),
             payload.get("error", "BAKE_FAILED"),
-            prompt="Ensure the active mesh has UVs and more than one subdivision level before retrying.",
+            prompt=(
+                "Pass overwrite=true to replace the existing file."
+                if payload.get("error") == "OUTPUT_EXISTS"
+                else "Ensure the active mesh has UVs and more than one subdivision level before retrying."
+            ),
             **context,
         )
     return zb_success(

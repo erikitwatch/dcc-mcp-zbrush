@@ -285,8 +285,13 @@ The adapter ships with these built-in skills in `src/dcc_mcp_zbrush/skills/`:
 #### `zbrush-scripting` (bootstrap stage, loaded by default)
 | Tool | Description |
 |------|-------------|
-| `execute_python` | Execute arbitrary Python code in ZBrush VM (escape hatch) |
 | `get_session_info` | ZBrush version, active tool path, subtool count |
+
+#### `zbrush-execute-python` (opt-in, `optin_skills/`)
+Not discovered unless `DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON=1`; `load_skill` refuses it otherwise.
+| Tool | Description |
+|------|-------------|
+| `execute_python` | Execute arbitrary Python code in ZBrush VM (escape hatch) |
 
 #### `zbrush-scene` (scene stage, loaded by default)
 | Tool | Description |
@@ -331,7 +336,7 @@ Minimal mode (`DCC_MCP_MINIMAL=1`) loads only bootstrap + scene at startup. Addi
 | Inspect active tool | `zbrush_scene__get_scene_info` → `zbrush_scene__list_subtools` |
 | Switch subtool | `load_skill("zbrush-subtool")` → `zbrush_subtool__select_subtool` |
 | Export to OBJ | `zbrush_subtool__select_subtool` → `load_skill("zbrush-interchange")` → `zbrush_interchange__export_active_subtool_obj` |
-| Escape hatch | `load_skill("zbrush-scripting")` → `zbrush_scripting__execute_python` |
+| Escape hatch (opt-in) | `load_skill("zbrush-execute-python")` → `zbrush_execute_python__execute_python` |
 
 ### 7.4 Agent-Automatable vs Human-Required Steps
 

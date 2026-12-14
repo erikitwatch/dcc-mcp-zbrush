@@ -232,12 +232,17 @@ AI Agent → Gateway :9765 → OS-assigned MCP instance → ZBrushMcpServer
 | `DCC_MCP_ZBRUSH_SOCKET_PORT` | `9876` | Socket bridge port (sidecar) |
 | `DCC_MCP_GATEWAY_PORT` | `9765` | Gateway election port |
 | `DCC_MCP_MINIMAL` | `1` | Progressive skill loading |
+| `DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON` | `0` | Opt in to the `zbrush-execute-python` skill (raw Python in ZBrush) |
+| `DCC_MCP_ZBRUSH_ACK_TIMEOUT` | `3` | Seconds to wait for ZBrush to acknowledge a request before reporting ZBRUSH_BLOCKED |
+| `DCC_MCP_ZBRUSH_OBJ_PREFLIGHT_MAX_MB` | `1024` | Largest OBJ (MB) the import face-size preflight will scan |
+| `DCC_MCP_ZBRUSH_REFINE_MAX_FACES` | `20000000` | Face-count ceiling a refine may reach after its Divide operations |
 
 ## Bundled skills
 
 | Skill | Tools |
 |-------|-------|
-| `zbrush-scripting` | `execute_python`, `get_session_info` |
+| `zbrush-scripting` | `get_session_info` |
+| `zbrush-execute-python` (opt-in) | `execute_python` |
 | `zbrush-scene` | `get_scene_info`, `list_subtools` |
 | `zbrush-subtool` | `select_subtool`, `get_subtool_status`, `inspect_active_mesh`, `remesh_active_subtool`, `refine_active_subtool`, `bake_active_subtool_map` |
 | `zbrush-brush` | `create_wrinkle_brush`, `load_wrinkle_brush` |

@@ -15,8 +15,15 @@ ENV_SOCKET_HOST = "DCC_MCP_ZBRUSH_SOCKET_HOST"
 ENV_SOCKET_PORT = "DCC_MCP_ZBRUSH_SOCKET_PORT"
 ENV_AUTOSTART = "DCC_MCP_ZBRUSH_AUTOSTART"
 ENV_ENABLE_GATEWAY_FAILOVER = "DCC_MCP_ZBRUSH_ENABLE_GATEWAY_FAILOVER"
+ENV_ACK_TIMEOUT = "DCC_MCP_ZBRUSH_ACK_TIMEOUT"
+ENV_ALLOW_EXECUTE_PYTHON = "DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON"
+ENV_REFINE_MAX_FACES = "DCC_MCP_ZBRUSH_REFINE_MAX_FACES"
+ENV_OBJ_PREFLIGHT_MAX_MB = "DCC_MCP_ZBRUSH_OBJ_PREFLIGHT_MAX_MB"
 
 DEFAULT_SOCKET_PORT = 9876
+DEFAULT_ACK_TIMEOUT_SEC = 3.0
+DEFAULT_OBJ_PREFLIGHT_MAX_MB = 1024
+DEFAULT_REFINE_MAX_FACES = 20_000_000
 
 
 def _env_truthy(name: str) -> bool:
@@ -80,3 +87,55 @@ def resolve_socket_endpoint(
             logger.warning("Invalid %s=%r; using %d", ENV_SOCKET_PORT, raw, DEFAULT_SOCKET_PORT)
             resolved_port = DEFAULT_SOCKET_PORT
     return resolved_host, resolved_port
+
+
+def resolve_ack_timeout(value: Optional[float] = None) -> float:
+    """Seconds to wait for the plugin to acknowledge a request before reporting a block."""
+    if value is not None:
+        return float(value)
+    raw = os.environ.get(ENV_ACK_TIMEOUT, "").strip()
+    if not raw:
+        return DEFAULT_ACK_TIMEOUT_SEC
+    try:
+        resolved = float(raw)
+    except ValueError:
+        resolved = 0.0
+    if resolved <= 0:
+        logger.warning("Invalid %s=%r; using %g", ENV_ACK_TIMEOUT, raw, DEFAULT_ACK_TIMEOUT_SEC)
+        return DEFAULT_ACK_TIMEOUT_SEC
+    return resolved
+
+
+def resolve_obj_preflight_max_bytes() -> int:
+    """Largest OBJ the face-size preflight will scan; bigger files are refused."""
+    raw = os.environ.get(ENV_OBJ_PREFLIGHT_MAX_MB, "").strip()
+    megabytes = DEFAULT_OBJ_PREFLIGHT_MAX_MB
+    if raw:
+        try:
+            megabytes = int(raw)
+        except ValueError:
+            megabytes = 0
+        if megabytes <= 0:
+            logger.warning("Invalid %s=%r; using %d", ENV_OBJ_PREFLIGHT_MAX_MB, raw, DEFAULT_OBJ_PREFLIGHT_MAX_MB)
+            megabytes = DEFAULT_OBJ_PREFLIGHT_MAX_MB
+    return megabytes * 1024 * 1024
+
+
+def resolve_allow_execute_python() -> bool:
+    """True only when ``DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON`` opts in to raw Python execution."""
+    return _env_truthy(ENV_ALLOW_EXECUTE_PYTHON)
+
+
+def resolve_refine_max_faces() -> int:
+    """Face-count ceiling a refine may reach after its Divide operations."""
+    raw = os.environ.get(ENV_REFINE_MAX_FACES, "").strip()
+    if not raw:
+        return DEFAULT_REFINE_MAX_FACES
+    try:
+        resolved = int(raw)
+    except ValueError:
+        resolved = 0
+    if resolved <= 0:
+        logger.warning("Invalid %s=%r; using %d", ENV_REFINE_MAX_FACES, raw, DEFAULT_REFINE_MAX_FACES)
+        return DEFAULT_REFINE_MAX_FACES
+    return resolved

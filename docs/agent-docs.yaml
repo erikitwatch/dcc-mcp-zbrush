@@ -57,13 +57,25 @@ env_vars:
   - name: DCC_MCP_MINIMAL
     default: "1"
     purpose: "Progressive skill loading"
+  - name: DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON
+    default: "0"
+    purpose: "Opt in to the zbrush-execute-python skill (raw Python in ZBrush)"
+  - name: DCC_MCP_ZBRUSH_ACK_TIMEOUT
+    default: "3"
+    purpose: "Seconds to wait for ZBrush to acknowledge a request before reporting ZBRUSH_BLOCKED"
+  - name: DCC_MCP_ZBRUSH_OBJ_PREFLIGHT_MAX_MB
+    default: "1024"
+    purpose: "Largest OBJ (MB) the import face-size preflight will scan"
+  - name: DCC_MCP_ZBRUSH_REFINE_MAX_FACES
+    default: "20000000"
+    purpose: "Face-count ceiling a refine may reach after its Divide operations"
 
 skills_workflow:
   steps:
     - 'search_skills(query="subtool") → find skill'
     - 'load_skill("zbrush-scene") → expand tools'
     - "call zbrush_scene__list_subtools"
-    - "execute_python only when no typed skill fits"
+    - "execute_python is off by default; DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON=1 enables zbrush-execute-python"
   default_minimal:
     - zbrush-scripting
     - zbrush-scene
@@ -71,8 +83,10 @@ skills_workflow:
 bundled_skills:
   - name: zbrush-scripting
     tools:
-      - execute_python
       - get_session_info
+  - name: zbrush-execute-python (opt-in)
+    tools:
+      - execute_python
   - name: zbrush-scene
     tools:
       - get_scene_info
@@ -193,7 +207,7 @@ failure_modes:
     fix: Do not bypass; select a fixed official version and retry
   - problem: subprocess fails
     cause: "ZBrush Python VM does not support subprocess"
-    fix: Use execute_python skill instead
+    fix: Use the typed zbrush tools; execute_python needs DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON=1
   - problem: Calls return ZBRUSH_BLOCKED or time out while ZBrush looks frozen
     cause: "A modal note (popup) blocks the ZBrush main thread"
     fix: "load_skill zbrush-dialog, call get_active_dialog, then click_dialog_button; never resend the timed-out call"

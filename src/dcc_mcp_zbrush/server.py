@@ -11,7 +11,7 @@ from dcc_mcp_core import DccServerOptions, MinimalModeConfig
 from dcc_mcp_core.server_base import DccServerBase
 
 from dcc_mcp_zbrush.__version__ import __version__
-from dcc_mcp_zbrush._skill_loader import build_minimal_mode_config
+from dcc_mcp_zbrush._skill_loader import EXECUTE_PYTHON_SKILL, build_minimal_mode_config
 from dcc_mcp_zbrush._version_probe import get_zbrush_version_string
 
 logger = logging.getLogger(__name__)
@@ -21,6 +21,18 @@ SERVER_VERSION = __version__
 DEFAULT_PORT = 0
 _DCC_NAME = "zbrush"
 _BUILTIN_SKILLS_DIR = Path(__file__).resolve().parent / "skills"
+_OPTIN_SKILLS_DIR = Path(__file__).resolve().parent / "optin_skills"
+
+
+class SkillNotPermittedError(PermissionError):
+    """Raised when a skill that needs an explicit opt-in is requested without it."""
+
+
+def optin_skill_paths() -> List[str]:
+    """Search paths for skills that stay undiscoverable unless explicitly enabled."""
+    from dcc_mcp_zbrush import _env  # noqa: PLC0415
+
+    return [str(_OPTIN_SKILLS_DIR)] if _env.resolve_allow_execute_python() else []
 
 
 @dataclass
@@ -139,7 +151,7 @@ class ZBrushMcpServer(DccServerBase):
 
     def _collect_skill_paths(self) -> List[str]:
         return self.collect_skill_search_paths(
-            extra_paths=self._extra_skill_paths,
+            extra_paths=self._extra_skill_paths + optin_skill_paths(),
             filter_existing=True,
         )
 
@@ -208,7 +220,7 @@ class ZBrushMcpServer(DccServerBase):
         self._host_dispatcher = _executor.attach_inprocess_executor(self)
 
         super().register_builtin_actions(
-            extra_skill_paths=extra_skill_paths,
+            extra_skill_paths=[*(extra_skill_paths or []), *optin_skill_paths()] or None,
             include_bundled=include_bundled,
             minimal_mode=minimal_mode,
         )
@@ -249,6 +261,12 @@ class ZBrushMcpServer(DccServerBase):
         return int(self._server.discover(extra_paths=paths, dcc_name=_DCC_NAME))
 
     def load_skill(self, skill_name: str) -> List[str]:
+        from dcc_mcp_zbrush import _env  # noqa: PLC0415
+
+        if skill_name == EXECUTE_PYTHON_SKILL and not _env.resolve_allow_execute_python():
+            raise SkillNotPermittedError(
+                f"{EXECUTE_PYTHON_SKILL} is disabled; set {_env.ENV_ALLOW_EXECUTE_PYTHON}=1 to allow it"
+            )
         if self._handle is None:
             raise RuntimeError("Server is not running — call start() first")
         return list(self._server.load_skill(skill_name))

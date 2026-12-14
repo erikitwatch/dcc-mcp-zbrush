@@ -143,6 +143,8 @@ def test_refine_active_subtool_uses_typed_zbrush_operations() -> None:
     mod = _load_script("zbrush-subtool", "refine_active_subtool.py")
     mock_zbc = MagicMock()
     mock_zbc.get_active_tool_path.return_value = "/ZBrush/signal_forge.ZTL"
+    mock_zbc.query_mesh3d.return_value = [1_000.0]
+    mock_zbc.get.side_effect = lambda path: {"Tool:Deformation:Polish": 3.0, "Tool:Deformation:Inflate": -2.0}[path]
 
     with patch(
         "dcc_mcp_zbrush._skill_host.run_in_zbrush",
@@ -162,6 +164,8 @@ def test_refine_active_subtool_uses_typed_zbrush_operations() -> None:
     assert mock_zbc.set.call_args_list == [
         call("Tool:Deformation:Polish", 12.0),
         call("Tool:Deformation:Inflate", 1.5),
+        call("Tool:Deformation:Polish", 3.0),
+        call("Tool:Deformation:Inflate", -2.0),
     ]
 
 
@@ -331,11 +335,15 @@ def test_load_wrinkle_brush_reapplies_global_draw_settings(tmp_path) -> None:
     assert call("Draw:Focal Shift", -70.0) in mock_zbc.set.call_args_list
 
 
+def _polyframe_sets(mock_zbc: MagicMock) -> list:
+    return [item for item in mock_zbc.set.call_args_list if item.args[0] == "Transform:PolyF"]
+
+
 def test_capture_turntable_exports_frames_and_restores_transform(tmp_path) -> None:
     mod = _load_script("zbrush-viewport", "capture_turntable.py")
     mock_zbc = MagicMock()
     mock_zbc.exists.return_value = True
-    mock_zbc.get.return_value = 1
+    mock_zbc.get.side_effect = lambda item_path: 0 if item_path == "Transform:PolyF" else 1
     base_transform = [480.0, 360.0, 0.0, 300.0, 300.0, 300.0, 5.0, 10.0, 175.0]
     mock_zbc.get_transform.return_value = base_transform
     state: dict[str, str] = {}
@@ -362,8 +370,8 @@ def test_capture_turntable_exports_frames_and_restores_transform(tmp_path) -> No
     assert (tmp_path / "dragon-000.psd").read_bytes() == b"psd"
     assert (tmp_path / "dragon-001.psd").read_bytes() == b"psd"
     assert mock_zbc.set_transform.call_args_list[-1] == call(*base_transform)
-    assert [item.args[0] for item in mock_zbc.press_key.call_args_list] == ["SHIFT+F", "SHIFT+F"]
-    assert all(callable(item.args[1]) for item in mock_zbc.press_key.call_args_list)
+    assert _polyframe_sets(mock_zbc) == [call("Transform:PolyF", 1), call("Transform:PolyF", 0)]
+    mock_zbc.press_key.assert_not_called()
     assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
 
 
@@ -388,6 +396,7 @@ def test_capture_turntable_restores_polyframe_after_export_failure(tmp_path) -> 
     mod = _load_script("zbrush-viewport", "capture_turntable.py")
     mock_zbc = MagicMock()
     mock_zbc.exists.return_value = True
+    mock_zbc.get.side_effect = lambda item_path: 0 if item_path == "Transform:PolyF" else 1
     base_transform = [480.0, 360.0, 0.0, 300.0, 300.0, 300.0, 5.0, 10.0, 175.0]
     mock_zbc.get_transform.return_value = base_transform
 
@@ -395,4 +404,374 @@ def test_capture_turntable_restores_polyframe_after_export_failure(tmp_path) -> 
         mod._capture(mock_zbc, str(tmp_path), [0.0], "dragon", False, True)
 
     assert mock_zbc.set_transform.call_args_list[-1] == call(*base_transform)
-    assert [item.args[0] for item in mock_zbc.press_key.call_args_list] == ["SHIFT+F", "SHIFT+F"]
+    assert _polyframe_sets(mock_zbc) == [call("Transform:PolyF", 1), call("Transform:PolyF", 0)]
+    mock_zbc.press_key.assert_not_called()
+
+
+def test_capture_turntable_keeps_polyframe_that_was_already_on(tmp_path) -> None:
+    mod = _load_script("zbrush-viewport", "capture_turntable.py")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.get.return_value = 1
+    mock_zbc.get_transform.return_value = [0.0] * 9
+
+    with pytest.raises(RuntimeError, match="did not export"):
+        mod._capture(mock_zbc, str(tmp_path), [0.0], "dragon", False, True)
+
+    assert _polyframe_sets(mock_zbc) == [call("Transform:PolyF", 1), call("Transform:PolyF", 1)]
+
+
+def test_capture_turntable_never_touches_polyframe_when_not_requested(tmp_path) -> None:
+    mod = _load_script("zbrush-viewport", "capture_turntable.py")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.get.return_value = 1
+    mock_zbc.get_transform.return_value = [0.0] * 9
+
+    with pytest.raises(RuntimeError, match="did not export"):
+        mod._capture(mock_zbc, str(tmp_path), [0.0], "dragon", False, False)
+
+    assert _polyframe_sets(mock_zbc) == []
+    mock_zbc.press_key.assert_not_called()
+
+
+def test_capture_turntable_requires_the_polyframe_control(tmp_path) -> None:
+    mod = _load_script("zbrush-viewport", "capture_turntable.py")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.side_effect = lambda item_path: item_path != "Transform:PolyF"
+
+    with pytest.raises(RuntimeError, match="Transform:PolyF"):
+        mod._capture(mock_zbc, str(tmp_path), [0.0], "dragon", False, True)
+
+    mock_zbc.press_key.assert_not_called()
+    mock_zbc.set_transform.assert_not_called()
+
+
+def test_capture_turntable_timeout_scales_with_frame_count() -> None:
+    mod = _load_script("zbrush-viewport", "capture_turntable.py")
+    assert mod._frame_timeout(1) == 60.0
+    assert mod._frame_timeout(12) == 180.0
+    assert mod._frame_timeout(72) == 1080.0
+
+
+def test_capture_turntable_passes_the_scaled_timeout_to_the_bridge(tmp_path) -> None:
+    mod = _load_script("zbrush-viewport", "capture_turntable.py")
+    seen: dict = {}
+
+    def run(_embedded, method, **kwargs):
+        seen.update(method=method, **kwargs)
+        return {"frames": [], "output_dir": str(tmp_path)}
+
+    with patch("dcc_mcp_zbrush._skill_host.run_in_zbrush", run):
+        mod.capture_turntable(output_dir=str(tmp_path), angles=list(range(72)))
+
+    assert seen["method"] == "capture_turntable"
+    assert seen["bridge_timeout"] == 1080.0
+
+
+def test_run_in_zbrush_forwards_a_bridge_timeout() -> None:
+    from dcc_mcp_zbrush._skill_host import run_in_zbrush
+
+    bridge = MagicMock()
+    bridge.call.return_value = {"ok": True}
+    with (
+        patch("dcc_mcp_zbrush._version_probe.is_zbrush_available", return_value=False),
+        patch("dcc_mcp_zbrush.api.get_bridge", return_value=bridge),
+    ):
+        run_in_zbrush(lambda _zbc: {}, "capture_turntable", bridge_timeout=900.0, prefix="a")
+        bridge.call.assert_called_with("capture_turntable", timeout=900.0, prefix="a")
+        run_in_zbrush(lambda _zbc: {}, "get_scene_info")
+        bridge.call.assert_called_with("get_scene_info")
+
+
+def test_bake_tool_schema_exposes_overwrite_defaulting_to_false() -> None:
+    data = yaml.safe_load((_SKILLS_ROOT / "zbrush-subtool" / "tools.yaml").read_text(encoding="utf-8"))
+    bake = next(tool for tool in data["tools"] if tool["name"] == "bake_active_subtool_map")
+
+    assert bake["input_schema"]["properties"]["overwrite"] == {
+        "type": "boolean",
+        "default": False,
+        "description": "Replace an existing file at output_path. Off by default.",
+    }
+    assert "overwrite" not in bake["input_schema"].get("required", [])
+
+
+def test_bake_active_subtool_map_refuses_an_existing_output_unless_overwrite(tmp_path) -> None:
+    mod = _load_script("zbrush-subtool", "bake_active_subtool_map.py")
+    output_path = tmp_path / "normal.tif"
+    output_path.write_bytes(b"original")
+    mock_zbc = MagicMock()
+
+    with patch(
+        "dcc_mcp_zbrush._skill_host.run_in_zbrush",
+        lambda embedded, *_a, **_k: embedded(mock_zbc),
+    ):
+        result = mod.bake_active_subtool_map(map_type="normal", output_path=str(output_path))
+
+    assert result["success"] is False
+    assert result["error"] == "OUTPUT_EXISTS"
+    assert output_path.read_bytes() == b"original"
+    mock_zbc.press.assert_not_called()
+
+
+def test_bake_active_subtool_map_forwards_overwrite_to_the_bridge(tmp_path) -> None:
+    mod = _load_script("zbrush-subtool", "bake_active_subtool_map.py")
+    seen: dict = {}
+
+    def run(_embedded, method, **kwargs):
+        seen.update(method=method, **kwargs)
+        return {"map_type": "normal", "output_path": kwargs["output_path"]}
+
+    with patch("dcc_mcp_zbrush._skill_host.run_in_zbrush", run):
+        mod.bake_active_subtool_map(map_type="normal", output_path=str(tmp_path / "n.tif"), overwrite=True)
+        assert seen["overwrite"] is True
+        mod.bake_active_subtool_map(map_type="normal", output_path=str(tmp_path / "n.tif"))
+        assert seen["overwrite"] is False
+
+
+def test_bake_active_subtool_map_stops_lowering_at_the_cap(tmp_path) -> None:
+    mod = _load_script("zbrush-subtool", "bake_active_subtool_map.py")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.return_value = True
+    mock_zbc.query_mesh3d.return_value = [0.0, 0.0, 1.0, 1.0]
+    mock_zbc.get.return_value = 1.0
+
+    with pytest.raises(RuntimeError, match="Lower Res did not finish after 16 presses"):
+        mod._bake(mock_zbc, "normal", str(tmp_path / "normal.tif"), 512, 512, True, 8)
+
+    presses = [item.args[0] for item in mock_zbc.press.call_args_list]
+    assert presses.count("Tool:Geometry:Lower Res") == 16
+    assert presses.count("Tool:Geometry:Higher Res") == 16
+
+
+def test_bake_active_subtool_map_failed_restore_does_not_mask_the_bake_error(tmp_path) -> None:
+    mod = _load_script("zbrush-subtool", "bake_active_subtool_map.py")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    lower_res_enabled = iter((True, False))
+    mock_zbc.is_enabled.side_effect = lambda path: (
+        next(lower_res_enabled) if path == "Tool:Geometry:Lower Res" else path != "Tool:Geometry:Higher Res"
+    )
+    mock_zbc.query_mesh3d.return_value = [0.0, 0.0, 1.0, 1.0]
+    mock_zbc.get.return_value = 1.0
+
+    def press(item_path: str) -> None:
+        if item_path == "Texture:Export":
+            raise RuntimeError("export failed")
+
+    mock_zbc.press.side_effect = press
+
+    with pytest.raises(RuntimeError, match="export failed") as caught:
+        mod._bake(mock_zbc, "normal", str(tmp_path / "normal.tif"), 512, 512, True, 8)
+
+    assert "could not restore the original subdivision level" in str(caught.value.__cause__)
+
+
+def _refine_zbc(face_count: float) -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.query_mesh3d.return_value = [face_count]
+    mock_zbc.get.side_effect = lambda path: {"Tool:Deformation:Polish": 3.0, "Tool:Deformation:Inflate": -2.0}[path]
+    return mock_zbc
+
+
+def test_refine_active_subtool_refuses_a_result_over_the_face_ceiling(monkeypatch) -> None:
+    mod = _load_script("zbrush-subtool", "refine_active_subtool.py")
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _refine_zbc(6_000_000)
+
+    with patch(
+        "dcc_mcp_zbrush._skill_host.run_in_zbrush",
+        lambda embedded, *_a, **_k: embedded(mock_zbc),
+    ):
+        result = mod.refine_active_subtool(subdivision_levels=1, polish=5)
+
+    assert result["success"] is False
+    assert result["error"] == "REFINE_TOO_LARGE"
+    assert result["context"]["projected_face_count"] == 24_000_000
+    assert result["context"]["max_face_count"] == 20_000_000
+    mock_zbc.press.assert_not_called()
+    mock_zbc.set.assert_not_called()
+
+
+def test_refine_active_subtool_allows_exactly_the_ceiling(monkeypatch) -> None:
+    mod = _load_script("zbrush-subtool", "refine_active_subtool.py")
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _refine_zbc(5_000_000)
+
+    result = mod._refine(mock_zbc, 1, 0, 0)
+
+    assert result["projected_face_count"] == 20_000_000
+    assert mock_zbc.press.call_args_list == [call("Tool:Geometry:Divide")]
+
+
+def test_refine_face_ceiling_is_configurable(monkeypatch) -> None:
+    mod = _load_script("zbrush-subtool", "refine_active_subtool.py")
+    monkeypatch.setenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", "1000")
+    mock_zbc = _refine_zbc(300)
+
+    result = mod._refine(mock_zbc, 2, 0, 0)
+
+    assert result["error"] == "REFINE_TOO_LARGE"
+    assert result["projected_face_count"] == 4_800
+    mock_zbc.press.assert_not_called()
+
+
+def test_refine_restores_sliders_when_a_divide_fails(monkeypatch) -> None:
+    mod = _load_script("zbrush-subtool", "refine_active_subtool.py")
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _refine_zbc(1_000)
+    mock_zbc.press.side_effect = RuntimeError("divide failed")
+
+    with pytest.raises(RuntimeError, match="divide failed"):
+        mod._refine(mock_zbc, 2, 12, 1.5)
+
+    assert mock_zbc.set.call_args_list == [
+        call("Tool:Deformation:Polish", 3.0),
+        call("Tool:Deformation:Inflate", -2.0),
+    ]
+
+
+def test_refine_leaves_sliders_alone_when_no_deformation_is_requested(monkeypatch) -> None:
+    mod = _load_script("zbrush-subtool", "refine_active_subtool.py")
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _refine_zbc(1_000)
+
+    mod._refine(mock_zbc, 1, 0, 0)
+
+    mock_zbc.get.assert_not_called()
+    mock_zbc.set.assert_not_called()
+
+
+def test_refine_tool_declares_a_timeout_hint() -> None:
+    data = yaml.safe_load((_SKILLS_ROOT / "zbrush-subtool" / "tools.yaml").read_text(encoding="utf-8"))
+    refine = next(tool for tool in data["tools"] if tool["name"] == "refine_active_subtool")
+
+    assert refine["timeout_hint_secs"] == 600
+
+
+def _remesh_zbc(*, delete_enabled: bool = True) -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.side_effect = lambda path: path != "Tool:SubTool:Delete" or delete_enabled
+    mock_zbc.query_mesh3d.return_value = [5_000_000.0]
+    counts = {"subtools": 1}
+
+    def press(path: str) -> None:
+        if path == "Tool:SubTool:Duplicate":
+            counts["subtools"] += 1
+        elif path == "Tool:SubTool:Delete":
+            counts["subtools"] -= 1
+        elif path == "Tool:Geometry:ZRemesher":
+            raise RuntimeError("remesh failed")
+
+    mock_zbc.press.side_effect = press
+    mock_zbc.get_subtool_count.side_effect = lambda: counts["subtools"]
+    return mock_zbc
+
+
+def test_remesh_failure_deletes_the_duplicate_it_created() -> None:
+    mod = _load_script("zbrush-subtool", "remesh_active_subtool.py")
+    mock_zbc = _remesh_zbc()
+
+    with pytest.raises(RuntimeError, match="remesh failed"):
+        mod._remesh(mock_zbc, 50_000, True)
+
+    assert mock_zbc.press.call_args_list[-1] == call("Tool:SubTool:Delete")
+    assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
+
+
+def test_remesh_failure_reports_a_duplicate_it_could_not_delete() -> None:
+    mod = _load_script("zbrush-subtool", "remesh_active_subtool.py")
+    mock_zbc = _remesh_zbc(delete_enabled=False)
+
+    with pytest.raises(RuntimeError, match="remesh failed; the duplicate subtool could not be removed"):
+        mod._remesh(mock_zbc, 50_000, True)
+
+
+def test_remesh_failure_without_a_duplicate_deletes_nothing() -> None:
+    mod = _load_script("zbrush-subtool", "remesh_active_subtool.py")
+    mock_zbc = _remesh_zbc()
+
+    with pytest.raises(RuntimeError, match="remesh failed"):
+        mod._remesh(mock_zbc, 50_000, False)
+
+    assert call("Tool:SubTool:Delete") not in mock_zbc.press.call_args_list
+
+
+def test_export_tool_schema_has_overwrite_and_a_timeout_hint() -> None:
+    data = yaml.safe_load((_SKILLS_ROOT / "zbrush-interchange" / "tools.yaml").read_text(encoding="utf-8"))
+    export = next(tool for tool in data["tools"] if tool["name"] == "export_active_subtool_obj")
+
+    assert export["timeout_hint_secs"] == 300
+    assert export["input_schema"]["required"] == ["output_path"]
+    assert export["input_schema"]["properties"]["overwrite"]["default"] is False
+
+
+def _export_zbc(content: bytes = b"o asset\n") -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.get_active_tool_path.return_value = "/ZBrush/asset"
+    state: dict[str, str] = {}
+    mock_zbc.set_next_filename.side_effect = lambda path: state.update(path=path)
+
+    def press(item_path: str) -> None:
+        if item_path == "Tool:Export" and content:
+            Path(state["path"]).write_bytes(content)
+
+    mock_zbc.press.side_effect = press
+    return mock_zbc
+
+
+def _export(mod, mock_zbc, **kwargs):
+    with patch(
+        "dcc_mcp_zbrush._skill_host.run_in_zbrush",
+        lambda embedded, *_a, **_k: embedded(mock_zbc),
+    ):
+        return mod.export_active_subtool_obj(**kwargs)
+
+
+def test_export_active_subtool_obj_writes_through_a_staging_file(tmp_path) -> None:
+    mod = _load_script("zbrush-interchange", "export_active_subtool_obj.py")
+    output_path = tmp_path / "asset.obj"
+
+    result = _export(mod, _export_zbc(), output_path=str(output_path))
+
+    assert result["success"] is True
+    assert result["context"]["bytes"] == len(b"o asset\n")
+    assert [item.name for item in tmp_path.iterdir()] == ["asset.obj"]
+
+
+def test_export_active_subtool_obj_validates_the_path(tmp_path) -> None:
+    mod = _load_script("zbrush-interchange", "export_active_subtool_obj.py")
+    mock_zbc = _export_zbc()
+
+    assert _export(mod, mock_zbc, output_path="asset.obj")["error"] == "OUTPUT_PATH_NOT_ABSOLUTE"
+    assert _export(mod, mock_zbc, output_path=str(tmp_path / "asset.fbx"))["error"] == "UNSUPPORTED_FORMAT"
+    assert _export(mod, mock_zbc, output_path=str(tmp_path / "gone" / "asset.obj"))["error"] == "OUTPUT_DIR_MISSING"
+    mock_zbc.press.assert_not_called()
+
+
+def test_export_active_subtool_obj_refuses_overwrite_unless_asked(tmp_path) -> None:
+    mod = _load_script("zbrush-interchange", "export_active_subtool_obj.py")
+    output_path = tmp_path / "asset.obj"
+    output_path.write_bytes(b"original")
+
+    refused = _export(mod, _export_zbc(b"new"), output_path=str(output_path))
+    replaced = _export(mod, _export_zbc(b"new"), output_path=str(output_path), overwrite=True)
+
+    assert refused["success"] is False
+    assert refused["error"] == "OUTPUT_EXISTS"
+    assert replaced["success"] is True
+    assert output_path.read_bytes() == b"new"
+
+
+def test_export_active_subtool_obj_fails_when_nothing_was_written(tmp_path) -> None:
+    mod = _load_script("zbrush-interchange", "export_active_subtool_obj.py")
+    output_path = tmp_path / "asset.obj"
+
+    result = _export(mod, _export_zbc(b""), output_path=str(output_path))
+
+    assert result["success"] is False
+    assert result["error"] == "EXPORT_FAILED"
+    assert not output_path.exists()
+    assert list(tmp_path.iterdir()) == []

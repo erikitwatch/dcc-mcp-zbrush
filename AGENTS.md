@@ -1,3 +1,72 @@
+# AGENTS.md — dcc-mcp-zbrush (Erik's fork): entry file for every agent
+
+This is the entry file (ICM, [decision 4](docs/fork/decisions/004-the-fork-is-organized-for-agents-by-icm.md)).
+`CLAUDE.md` only points here. It runs past ICM's ~60 lines because the upstream agent notes must stay below,
+unchanged, so merges from upstream stay easy. Everything above that section is the fork's.
+
+## This fork
+
+`erikitwatch/dcc-mcp-zbrush` is Erik's fork of `dcc-mcp/dcc-mcp-zbrush` (maintainer loonghao): a Python package plus
+a ZBrush plugin that plugs ZBrush into the DCC-MCP gateway. The fork serves one person's PC (Mary, machine MurryPC)
+and puts it behind a remote MCP at `https://mcp.wmtech.app/mary/zbrush` (decisions 1 to 3). Keep it mergeable with
+`upstream/main`: the fork's own files live in the places listed below, and upstream-owned files change as little
+as possible.
+
+## Where things live
+
+| Path                                                                | What it holds                                                                          |
+| ------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `AGENTS.md`, `CLAUDE.md`                                            | this entry file, and the one line `@AGENTS.md`                                         |
+| `docs/fork/`                                                        | everything the fork owns: catalog, handoff, log, decisions ([CONTEXT.md](docs/fork/CONTEXT.md)) |
+| `scripts/check-icm-updated.sh`, `scripts/fork/`, `_tools/`          | the ICM check, the decisions index generator, the link checker                         |
+| `.github/workflows/fork-icm.yml`                                    | CI for the two checks above; the other workflows are upstream's                        |
+| `worker/` (added by the Worker PR)                                  | the Cloudflare Worker `mary-zbrush-mcp`, with its own `worker/CONTEXT.md`              |
+| `docs/mary-pc-setup.md` (added by the Worker PR)                    | setting up MurryPC: sidecar and tunnel connector                                       |
+| `src/`, `bridge/`, `tests/`, `tools/`, `README.md`, `install.md`, `llms.txt`, upstream `docs/*.md` | upstream's: the package, the ZBrush plugin and their docs; keep edits minimal |
+
+## Route by task
+
+| If you are                                       | Read first                                                                                              |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
+| starting, or asked for status                    | [docs/fork/handoff.md](docs/fork/handoff.md): where things stand, what's next, what waits on Erik       |
+| asking what happened when                        | [docs/fork/log/](docs/fork/log/2026-12-14.md), newest date first                                        |
+| about to reverse or add a settled choice         | [docs/fork/decisions.md](docs/fork/decisions.md), the index; then that one file in `docs/fork/decisions/` |
+| looking for a fork document                      | [docs/fork/CONTEXT.md](docs/fork/CONTEXT.md): the catalog, fork and upstream docs, one line each        |
+| working on the Worker                            | `worker/CONTEXT.md` (added by the Worker PR); decisions 2 and 3 first                                   |
+| setting up or fixing MurryPC                     | `docs/mary-pc-setup.md` (added by the Worker PR)                                                        |
+| changing the ZBrush tools, skills or bridge      | the upstream notes below, [docs/development.md](docs/development.md), [docs/blocked-bridge.md](docs/blocked-bridge.md) |
+| installing the adapter                           | [install.md](install.md), the canonical install SOP                                                     |
+
+## Hard rules
+
+- **No secrets in the repo, a PR, a log or chat.** Tunnel tokens, the Access service token `mary-zbrush-worker` and
+  Worker secrets are stored only as Worker secrets or on MurryPC (decision 2).
+- **Typed tools only, remotely.** Nothing that runs arbitrary code is forwarded to the Worker's caller: no
+  `execute_python`, nothing that loads the scripting skill; file paths stay in `C:\ZBrushMCP\` (decision 3). The
+  sidecar itself leaves `execute_python` out unless `DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON=1` (decision 5).
+- **Change through a branch and a pull request;** never push to `main`. Erik merges himself any PR that changes
+  `CLAUDE.md`, anything under `.github/`, `wrangler.jsonc` or `wrangler.toml`, migrations, or upstream's agent docs
+  (`llms.txt`, `docs/agent-docs.yaml`, the upstream section of this file), and any PR that is a draft or titled `[test]`.
+- **Keep upstream mergeable.** Don't reformat, rename or move upstream files; add fork files beside them. Offer a fix
+  back to `dcc-mcp/dcc-mcp-zbrush` only with Erik's OK (decision 1). Don't run `tools/sync_agent_docs.py`: it
+  rewrites this file from `docs/agent-docs.yaml` and drops this section.
+- **Decisions are one file each in `docs/fork/decisions/`.** Take the next free number (the highest in
+  [docs/fork/decisions.md](docs/fork/decisions.md) plus one); 006 and up are open. Rebuild the index with
+  `python scripts/fork/decisions_index.py`.
+
+## Keeping ICM current (a hard rule)
+
+Every pull request updates, in the same pull request, each ICM file its change makes stale: `docs/fork/handoff.md`
+and the dated log in `docs/fork/log/`, a decision file for a settled choice, `docs/fork/CONTEXT.md` for a new fork
+document, `worker/CONTEXT.md` for Worker changes, `docs/mary-pc-setup.md` for MurryPC changes, and this file for a
+new rule or path. Findings and open questions go into the repo (counts and outcomes only), never only into chat.
+CI (`.github/workflows/fork-icm.yml`) runs `bash scripts/check-icm-updated.sh`: a PR that changes `src/`, `bridge/`,
+`worker/` or `scripts/` and no ICM file fails, unless its body has a line `ICM: unchanged - <reason>` (three words
+or more; after adding it, re-run the check). Locally: `BASE=origin/main bash scripts/check-icm-updated.sh` and
+`python -I _tools/links.py --only AGENTS.md --only docs/fork --only worker/CONTEXT.md`.
+
+## Upstream agent notes (from dcc-mcp/dcc-mcp-zbrush)
+
 # AGENTS.md — dcc-mcp-zbrush
 
 > Navigation map for AI agents. Detailed API lives in `README.md`.
@@ -51,7 +120,7 @@ a running server.
 search_skills(query="subtool") → find skill
 load_skill("zbrush-scene") → expand tools
 call zbrush_scene__list_subtools
-execute_python only when no typed skill fits
+execute_python is off by default; DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON=1 enables zbrush-execute-python
 ```
 
 Default minimal mode loads zbrush-scripting, zbrush-scene.

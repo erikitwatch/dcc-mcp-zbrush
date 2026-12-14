@@ -28,8 +28,16 @@ from typing import Any, Callable, Dict, Iterator, Optional
 
 _ZBRUSH_REQUEST_LOCK = threading.Lock()
 _CLIENT_READ_SECONDS = 1.0
+_MAX_REQUEST_BYTES = 1024 * 1024
 _UI_POLL_SECONDS = 0.02
 _REQUEST_TIMEOUT_SECONDS = 600.0
+_MAX_REQUEST_TIMEOUT_SECONDS = 3600.0
+_POLYFRAME_CONTROL = "Transform:PolyF"
+_DUPLICATE_CONTROL = "Tool:SubTool:Duplicate"
+_MAX_LOWER_RES_STEPS = 16
+_REFINE_MAX_FACES_ENV = "DCC_MCP_ZBRUSH_REFINE_MAX_FACES"
+_REFINE_DEFAULT_MAX_FACES = 20_000_000
+_DELETE_SUBTOOL_CONTROL = "Tool:SubTool:Delete"
 _REQUEST_QUEUE: "queue.Queue[Dict[str, Any]]" = queue.Queue()
 _BRIDGE_THREAD: Optional[threading.Thread] = None
 _REQUEST_STATE_LOCK = threading.Lock()
@@ -88,7 +96,7 @@ def _handle_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"ok": True, "busy": active is not None, "active_method": active_method},
+            "result": {"ok": True, "busy": active is not None, "active_method": active_method, "ack": True},
         }
 
     with _ZBRUSH_REQUEST_LOCK:
@@ -131,13 +139,17 @@ def _handle_zbrush_request(method: Any, params: Dict[str, Any], req_id: Any) -> 
                 int(params.get("height", 2048)),
                 bool(params.get("smooth", True)),
                 int(params.get("border", 8)),
+                bool(params.get("overwrite", False)),
             )
         elif method == "create_wrinkle_brush":
             result = _create_wrinkle_brush(str(params.get("output_path", "")))
         elif method == "load_wrinkle_brush":
             result = _load_wrinkle_brush(str(params.get("brush_path", "")))
         elif method == "export_active_subtool_obj":
-            result = _export_active_subtool_obj(str(params.get("output_path", "")))
+            result = _export_active_subtool_obj(
+                str(params.get("output_path", "")),
+                bool(params.get("overwrite", False)),
+            )
         elif method == "capture_turntable":
             result = _capture_turntable(
                 str(params.get("output_dir", "")),
@@ -159,7 +171,7 @@ def _handle_zbrush_request(method: Any, params: Dict[str, Any], req_id: Any) -> 
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "error": {"code": -32000, "message": str(exc), "data": traceback.format_exc()},
+            "error": {"code": -32000, "message": str(exc), "data": {"traceback": traceback.format_exc()}},
         }
 
 
@@ -199,117 +211,27 @@ def _read_sdk_version(zbc):
     return version, edition
 
 
-# ── OBJ face-size preflight ──────────────────────────────────────────────
-# Mirrors dcc_mcp_zbrush._obj_preflight. This plugin is vendored into ZBrush
-# and may run without dcc-mcp-zbrush importable, so the logic is duplicated
-# here rather than imported. Keep the two copies in step.
+# ── OBJ size guard ───────────────────────────────────────────────────────
+# The face-size scan runs in the sidecar before a request is sent
+# (dcc_mcp_zbrush._obj_preflight). This plugin only does the cheap size check,
+# so no file is read on ZBrush's main thread.
 
-_MAX_FACE_VERTICES = 4
-_PREFLIGHT_MAX_FACES = 8
-_PREFLIGHT_MAX_BYTES = 256 * 1024 * 1024
-
-
-def _iter_obj_lines(stream):
-    """Yield ``(line_number, content)`` with BOM, comments and continuations resolved.
-
-    Mirrors ``dcc_mcp_zbrush._obj_preflight._iter_obj_lines``. A UTF-8 BOM
-    would otherwise hide a leading ``f`` record, and a trailing backslash
-    continues a face onto the next line — counting per line under-counts it.
-    Both cases would let an over-large face through to Tool:Import.
-    """
-    pending = ""
-    pending_start = 0
-    for line_number, raw_line in enumerate(stream, start=1):
-        line = raw_line.lstrip("\ufeff").rstrip("\n").rstrip("\r")
-        if not pending:
-            pending_start = line_number
-        comment = line.find("#")
-        if comment != -1:
-            line = line[:comment]
-        stripped = line.strip()
-        if stripped.endswith("\\"):
-            pending += stripped[:-1] + " "
-            continue
-        combined = pending + stripped
-        pending = ""
-        if combined:
-            yield pending_start, combined
-    if pending.strip():
-        yield pending_start, pending.strip()
+_PREFLIGHT_MAX_MB_ENV = "DCC_MCP_ZBRUSH_OBJ_PREFLIGHT_MAX_MB"
+_PREFLIGHT_DEFAULT_MAX_MB = 1024
 
 
-def _scan_obj_oversized_faces(path, max_faces=_PREFLIGHT_MAX_FACES, max_bytes=_PREFLIGHT_MAX_BYTES):
-    """Stream an OBJ and report faces with more than ``_MAX_FACE_VERTICES`` vertices.
-
-    ZBrush's OBJ importer triangulates on load; an over-large face makes it raise
-    a blocking Note. While that Note is open the main thread sits in a native
-    ``GetSystemInput`` loop holding the GIL, so the bridge cannot answer or
-    dismiss it. Validating here keeps the Note from ever opening.
-
-    ``ok=False`` means "could not verify"; callers must refuse the import rather
-    than fail open.
-    """
-    result = {
-        "ok": False,
-        "faces_checked": 0,
-        "oversized": [],
-        "truncated": False,
-        "max_face_vertices": _MAX_FACE_VERTICES,
-        "size_bytes": None,
-        "reason": None,
-    }
+def _obj_size_guard(path):
+    """Return a preflight failure when the OBJ is unreadable or over the size cap, else ``None``."""
+    megabytes = _env_int(_PREFLIGHT_MAX_MB_ENV, _PREFLIGHT_DEFAULT_MAX_MB)
+    if megabytes <= 0:
+        megabytes = _PREFLIGHT_DEFAULT_MAX_MB
     try:
         size_bytes = os.path.getsize(path)
     except OSError:
-        result["reason"] = "UNREADABLE"
-        return result
-
-    result["size_bytes"] = size_bytes
-    if size_bytes > max_bytes:
-        result["reason"] = "FILE_TOO_LARGE"
-        return result
-
-    oversized = []
-    faces_checked = 0
-    try:
-        with open(path, "r", encoding="utf-8", errors="strict") as stream:
-            for line_number, line in _iter_obj_lines(stream):
-                tokens = line.split()
-                if not tokens or tokens[0] != "f":
-                    continue
-
-                faces_checked += 1
-                vertex_count = len([token for token in tokens[1:] if token])
-                if vertex_count > _MAX_FACE_VERTICES:
-                    oversized.append({"line": line_number, "vertex_count": vertex_count})
-                    if len(oversized) >= max_faces:
-                        result["truncated"] = True
-                        break
-    except (OSError, UnicodeDecodeError):
-        result["reason"] = "UNREADABLE"
-        return result
-
-    result["ok"] = True
-    result["faces_checked"] = faces_checked
-    result["oversized"] = oversized
-    return result
-
-
-def _obj_preflight_error(preflight):
-    faces = preflight.get("oversized") or []
-    count = len(faces)
-    plural = "face" if count == 1 else "faces"
-    return {
-        "success": False,
-        "message": (
-            "OBJ has {} {} with more than {} vertices; ZBrush would open a "
-            "blocking Note. Triangulate or quadrangulate the mesh first "
-            "(ZRemesher or an external DCC) and retry."
-        ).format(count, plural, _MAX_FACE_VERTICES),
-        "error": "OBJ_FACE_TOO_LARGE",
-        "imported_nodes": [],
-        "preflight": preflight,
-    }
+        return {"ok": False, "reason": "UNREADABLE", "size_bytes": None}
+    if size_bytes > megabytes * 1024 * 1024:
+        return {"ok": False, "reason": "FILE_TOO_LARGE", "size_bytes": size_bytes}
+    return None
 
 
 def _obj_preflight_unverifiable_error(preflight):
@@ -477,12 +399,37 @@ def _refine_active_subtool(
     inflate: float,
 ) -> Dict[str, Any]:
     zbc = _import_zbc()
-    for _ in range(subdivision_levels):
-        zbc.press("Tool:Geometry:Divide")
+    ceiling = _env_int(_REFINE_MAX_FACES_ENV, _REFINE_DEFAULT_MAX_FACES)
+    if ceiling <= 0:
+        ceiling = _REFINE_DEFAULT_MAX_FACES
+    face_count = int(zbc.query_mesh3d(1)[0])
+    projected = face_count * 4 ** max(0, subdivision_levels)
+    if projected > ceiling:
+        return {
+            "success": False,
+            "message": (
+                f"Refining {face_count} faces by {subdivision_levels} level(s) would reach {projected} faces, "
+                f"over the {ceiling} face ceiling ({_REFINE_MAX_FACES_ENV})"
+            ),
+            "error": "REFINE_TOO_LARGE",
+            "face_count": face_count,
+            "projected_face_count": projected,
+            "max_face_count": ceiling,
+        }
+    deformations = {}
     if polish:
-        zbc.set("Tool:Deformation:Polish", polish)
+        deformations["Tool:Deformation:Polish"] = polish
     if inflate:
-        zbc.set("Tool:Deformation:Inflate", inflate)
+        deformations["Tool:Deformation:Inflate"] = inflate
+    originals = {item_path: zbc.get(item_path) for item_path in deformations}
+    try:
+        for _ in range(subdivision_levels):
+            zbc.press("Tool:Geometry:Divide")
+        for item_path, value in deformations.items():
+            zbc.set(item_path, value)
+    finally:
+        for item_path, value in originals.items():
+            zbc.set(item_path, value)
     path = str(zbc.get_active_tool_path() or "")
     return {
         "active_tool_path": path,
@@ -490,6 +437,8 @@ def _refine_active_subtool(
         "subdivision_levels": subdivision_levels,
         "polish": polish,
         "inflate": inflate,
+        "face_count_before": face_count,
+        "projected_face_count": projected,
     }
 
 
@@ -504,19 +453,26 @@ def _remesh_active_subtool(target_face_count: int, duplicate: bool) -> Dict[str,
     zbc = _import_zbc()
     target_control = "Tool:Geometry:ZRemesher:Target Polygons Count"
     remesh_control = "Tool:Geometry:ZRemesher"
-    duplicate_control = "Tool:SubTool:Duplicate"
     required = [target_control, remesh_control]
     if duplicate:
-        required.append(duplicate_control)
+        required.append(_DUPLICATE_CONTROL)
     _require_controls(zbc, *required)
 
     face_count_before = int(zbc.query_mesh3d(1)[0])
+    subtool_count_before = int(zbc.get_subtool_count())
+    duplicated = False
     started = time.perf_counter()
-    with _quiet_ui_actions(zbc):
-        if duplicate:
-            zbc.press(duplicate_control)
-        zbc.set(target_control, target_face_count / 1000.0)
-        zbc.press(remesh_control)
+    try:
+        with _quiet_ui_actions(zbc):
+            if duplicate:
+                duplicated = True
+                zbc.press(_DUPLICATE_CONTROL)
+            zbc.set(target_control, target_face_count / 1000.0)
+            zbc.press(remesh_control)
+    except Exception as exc:
+        if duplicated and not _discard_duplicate(zbc, subtool_count_before):
+            raise RuntimeError(f"{exc}; the duplicate subtool could not be removed") from exc
+        raise
     path = str(zbc.get_active_tool_path() or "")
     return {
         "active_tool_path": path,
@@ -547,6 +503,15 @@ def _inspect_active_mesh() -> Dict[str, Any]:
     }
 
 
+def _output_exists_error(abs_path: str) -> Dict[str, Any]:
+    return {
+        "success": False,
+        "message": f"Output already exists: {abs_path}. Pass overwrite=true to replace it.",
+        "error": "OUTPUT_EXISTS",
+        "output_path": abs_path,
+    }
+
+
 def _bake_active_subtool_map(
     map_type: str,
     output_path: str,
@@ -554,6 +519,7 @@ def _bake_active_subtool_map(
     height: int,
     smooth: bool,
     border: int,
+    overwrite: bool = False,
 ) -> Dict[str, Any]:
     normalized_type = map_type.strip().lower()
     if normalized_type not in {"normal", "displacement"}:
@@ -582,6 +548,8 @@ def _bake_active_subtool_map(
             "error": "OUTPUT_DIR_MISSING",
             "output_path": abs_path,
         }
+    if os.path.exists(abs_path) and not overwrite:
+        return _output_exists_error(abs_path)
     if width != height:
         return {
             "success": False,
@@ -644,9 +612,20 @@ def _bake_active_subtool_map(
     stage_path = os.path.join(directory, f".{stem}-{os.getpid()}-{time.time_ns()}{extension}")
     map_created = False
 
+    def restore(lowered: int) -> None:
+        try:
+            for _ in range(lowered):
+                if not zbc.exists("Tool:Geometry:Higher Res") or not zbc.is_enabled("Tool:Geometry:Higher Res"):
+                    raise RuntimeError("ZBrush could not restore the original subdivision level")
+                zbc.press("Tool:Geometry:Higher Res")
+        finally:
+            for item_path, value in saved_settings.items():
+                zbc.set(item_path, value)
+
     def bake_and_export() -> None:
         nonlocal map_created
         lowered = 0
+        failure: Optional[BaseException] = None
         try:
             zbc.set(map_size_control, width)
             zbc.set(map_border_control, border)
@@ -654,6 +633,8 @@ def _bake_active_subtool_map(
             if tangent_control:
                 zbc.set(tangent_control, 1)
             while zbc.exists("Tool:Geometry:Lower Res") and zbc.is_enabled("Tool:Geometry:Lower Res"):
+                if lowered >= _MAX_LOWER_RES_STEPS:
+                    raise RuntimeError(f"Lower Res did not finish after {_MAX_LOWER_RES_STEPS} presses")
                 zbc.press("Tool:Geometry:Lower Res")
                 lowered += 1
             zbc.press(controls["create"])
@@ -663,15 +644,16 @@ def _bake_active_subtool_map(
             zbc.set_next_filename(stage_path)
             zbc.press(controls["export"])
             map_created = True
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
             try:
-                for _ in range(lowered):
-                    if not zbc.exists("Tool:Geometry:Higher Res") or not zbc.is_enabled("Tool:Geometry:Higher Res"):
-                        raise RuntimeError("ZBrush could not restore the original subdivision level")
-                    zbc.press("Tool:Geometry:Higher Res")
-            finally:
-                for item_path, value in saved_settings.items():
-                    zbc.set(item_path, value)
+                restore(lowered)
+            except Exception as restore_error:
+                if failure is None:
+                    raise
+                raise failure from restore_error
 
     try:
         _run_quiet_ui(zbc, bake_and_export)
@@ -686,6 +668,8 @@ def _bake_active_subtool_map(
             }
         if not os.path.isfile(stage_path) or os.path.getsize(stage_path) == 0:
             raise RuntimeError("ZBrush did not export a non-empty baked map")
+        if os.path.exists(abs_path) and not overwrite:
+            return _output_exists_error(abs_path)
         os.replace(stage_path, abs_path)
         return {
             "map_type": normalized_type,
@@ -825,26 +809,60 @@ def _load_wrinkle_brush(brush_path: str) -> Dict[str, Any]:
     }
 
 
-def _export_active_subtool_obj(output_path: str) -> Dict[str, Any]:
-    zbc = _import_zbc()
-    directory = os.path.dirname(os.path.abspath(output_path))
-    if directory and not os.path.isdir(directory):
+def _export_active_subtool_obj(output_path: str, overwrite: bool = False) -> Dict[str, Any]:
+    if not output_path or not os.path.isabs(output_path):
+        return {
+            "success": False,
+            "message": "output_path must be an absolute path",
+            "error": "OUTPUT_PATH_NOT_ABSOLUTE",
+            "output_path": output_path,
+        }
+    abs_path = os.path.abspath(output_path)
+    if os.path.splitext(abs_path)[1].lower() != ".obj":
+        return {
+            "success": False,
+            "message": "output_path must end in .obj",
+            "error": "UNSUPPORTED_FORMAT",
+            "output_path": abs_path,
+        }
+    directory = os.path.dirname(abs_path)
+    if not os.path.isdir(directory):
         return {
             "success": False,
             "message": f"Output directory does not exist: {directory}",
             "error": "OUTPUT_DIR_MISSING",
-            "output_path": output_path,
+            "output_path": abs_path,
         }
-    abs_path = os.path.abspath(output_path)
+    if os.path.exists(abs_path) and not overwrite:
+        return _output_exists_error(abs_path)
+
+    zbc = _import_zbc()
+    stem = os.path.splitext(os.path.basename(abs_path))[0]
+    stage_path = os.path.join(directory, f".{stem}-{os.getpid()}-{time.time_ns()}.obj")
 
     def export_obj() -> None:
-        zbc.set_next_filename(abs_path)
+        zbc.set_next_filename(stage_path)
         zbc.press("Tool:Export")
 
-    _run_quiet_ui(zbc, export_obj)
+    try:
+        _run_quiet_ui(zbc, export_obj)
+        if not os.path.isfile(stage_path) or os.path.getsize(stage_path) == 0:
+            return {
+                "success": False,
+                "message": "ZBrush did not export a non-empty OBJ file",
+                "error": "EXPORT_FAILED",
+                "output_path": abs_path,
+            }
+        if os.path.exists(abs_path) and not overwrite:
+            return _output_exists_error(abs_path)
+        os.replace(stage_path, abs_path)
+    finally:
+        if os.path.isfile(stage_path):
+            os.remove(stage_path)
     path = str(zbc.get_active_tool_path() or "")
     return {
         "output_path": abs_path,
+        "bytes": os.path.getsize(abs_path),
         "active_tool_path": path,
         "subtool_name": _subtool_name(path),
     }
@@ -880,6 +898,8 @@ def _capture_turntable(
     required = ["Document:Export", "Transform:Edit"]
     if bpr_render:
         required.append("Render:BPR")
+    if polyframe:
+        required.append(_POLYFRAME_CONTROL)
     _require_controls(zbc, *required)
     if not bool(zbc.get("Transform:Edit")):
         return {
@@ -892,13 +912,13 @@ def _capture_turntable(
         raise RuntimeError("ZBrush returned an invalid tool transform")
 
     staged: list[tuple[str, str, float]] = []
-    polyframe_toggled = False
+    original_polyframe = None
     try:
         with _quiet_ui_actions(zbc):
             try:
                 if polyframe:
-                    zbc.press_key("SHIFT+F", lambda: None)
-                    polyframe_toggled = True
+                    original_polyframe = int(bool(zbc.get(_POLYFRAME_CONTROL)))
+                    zbc.set(_POLYFRAME_CONTROL, 1)
                 for index, angle in enumerate(normalized_angles):
                     zbc.set_transform(
                         x_rotate=base_transform[6],
@@ -922,8 +942,8 @@ def _capture_turntable(
                 try:
                     zbc.set_transform(*base_transform)
                 finally:
-                    if polyframe_toggled:
-                        zbc.press_key("SHIFT+F", lambda: None)
+                    if original_polyframe is not None:
+                        zbc.set(_POLYFRAME_CONTROL, original_polyframe)
                 zbc.update(redraw_ui=True)
 
         frames = []
@@ -941,6 +961,24 @@ def _capture_turntable(
         for stage_path, _final_path, _angle in staged:
             if os.path.isfile(stage_path):
                 os.remove(stage_path)
+
+
+def _active_mesh_is_empty(zbc: Any) -> bool:
+    try:
+        return int(zbc.query_mesh3d(0)[0]) == 0
+    except Exception:
+        return False
+
+
+def _discard_duplicate(zbc: Any, subtool_count_before: int) -> bool:
+    """Delete the subtool a failed operation duplicated; True once the count is back."""
+    try:
+        duplicated = int(zbc.get_subtool_count()) == subtool_count_before + 1
+        if duplicated and zbc.exists(_DELETE_SUBTOOL_CONTROL) and zbc.is_enabled(_DELETE_SUBTOOL_CONTROL):
+            zbc.press(_DELETE_SUBTOOL_CONTROL)
+        return int(zbc.get_subtool_count()) == subtool_count_before
+    except Exception:
+        return False
 
 
 def _import_to_scene(file_path: str) -> Dict[str, Any]:
@@ -966,39 +1004,62 @@ def _import_to_scene(file_path: str) -> Dict[str, Any]:
             "error": "FILE_NOT_FOUND",
             "imported_nodes": [],
         }
-    # Refuse faces ZBrush cannot triangulate: they raise a blocking Note that
-    # the bridge cannot observe or dismiss while the GIL is held.
-    preflight = _scan_obj_oversized_faces(abs_path)
-    if not preflight["ok"]:
-        return _obj_preflight_unverifiable_error(preflight)
-    if preflight["oversized"]:
-        return _obj_preflight_error(preflight)
+    guard = _obj_size_guard(abs_path)
+    if guard is not None:
+        return _obj_preflight_unverifiable_error(guard)
     zbc = _import_zbc()
-    subtool_count_before = int(zbc.get_subtool_count())
-    duplicate_failed = False
-
-    def import_obj() -> None:
-        nonlocal duplicate_failed
-        if zbc.exists("Tool:SubTool:Duplicate") and zbc.is_enabled("Tool:SubTool:Duplicate"):
-            zbc.press("Tool:SubTool:Duplicate")
-            if int(zbc.get_subtool_count()) != subtool_count_before + 1:
-                duplicate_failed = True
-                return
-            while zbc.exists("Tool:Geometry:Lower Res") and zbc.is_enabled("Tool:Geometry:Lower Res"):
-                zbc.press("Tool:Geometry:Lower Res")
-            if zbc.exists("Tool:Geometry:Del Higher") and zbc.is_enabled("Tool:Geometry:Del Higher"):
-                zbc.press("Tool:Geometry:Del Higher")
-        zbc.set_next_filename(abs_path)
-        zbc.press("Tool:Import")
-
-    _run_quiet_ui(zbc, import_obj)
-    if duplicate_failed:
+    can_duplicate = zbc.exists(_DUPLICATE_CONTROL) and zbc.is_enabled(_DUPLICATE_CONTROL)
+    if not can_duplicate and not _active_mesh_is_empty(zbc):
         return {
             "success": False,
-            "message": "ZBrush did not create an import target subtool",
-            "error": "SUBTOOL_CREATE_FAILED",
+            "message": (
+                f"{_DUPLICATE_CONTROL} is unavailable and the active subtool has geometry; "
+                "refusing to import over it"
+            ),
+            "error": "SUBTOOL_DUPLICATE_UNAVAILABLE",
             "imported_nodes": [],
         }
+    subtool_count_before = int(zbc.get_subtool_count())
+    failure: Optional[Dict[str, Any]] = None
+
+    def import_obj() -> None:
+        nonlocal failure
+        if can_duplicate:
+            zbc.press(_DUPLICATE_CONTROL)
+            if int(zbc.get_subtool_count()) != subtool_count_before + 1:
+                failure = {
+                    "success": False,
+                    "message": "ZBrush did not create an import target subtool",
+                    "error": "SUBTOOL_CREATE_FAILED",
+                    "imported_nodes": [],
+                }
+                return
+        try:
+            if can_duplicate:
+                lowered = 0
+                while zbc.exists("Tool:Geometry:Lower Res") and zbc.is_enabled("Tool:Geometry:Lower Res"):
+                    if lowered >= _MAX_LOWER_RES_STEPS:
+                        raise RuntimeError(f"Lower Res did not finish after {_MAX_LOWER_RES_STEPS} presses")
+                    zbc.press("Tool:Geometry:Lower Res")
+                    lowered += 1
+                if zbc.exists("Tool:Geometry:Del Higher") and zbc.is_enabled("Tool:Geometry:Del Higher"):
+                    zbc.press("Tool:Geometry:Del Higher")
+            zbc.set_next_filename(abs_path)
+            zbc.press("Tool:Import")
+        except Exception as exc:
+            if not can_duplicate:
+                raise
+            failure = {
+                "success": False,
+                "message": f"ZBrush could not import {abs_path}: {exc}",
+                "error": "IMPORT_FAILED",
+                "imported_nodes": [],
+                "duplicate_removed": _discard_duplicate(zbc, subtool_count_before),
+            }
+
+    _run_quiet_ui(zbc, import_obj)
+    if failure is not None:
+        return failure
     subtool_count_after = int(zbc.get_subtool_count())
     active_path = str(zbc.get_active_tool_path() or "")
     subtool_name = _subtool_name(active_path)
@@ -1007,6 +1068,7 @@ def _import_to_scene(file_path: str) -> Dict[str, Any]:
         "success": True,
         "file_path": abs_path,
         "imported_nodes": imported_nodes,
+        "imported_subtool": {"index": int(zbc.get_active_subtool_index()), "name": subtool_name},
         "subtool_count_before": subtool_count_before,
         "subtool_count_after": subtool_count_after,
         "active_tool_path": active_path,
@@ -1041,19 +1103,82 @@ def _route_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     return _dispatch_request(payload)
 
 
+_ACK_LINE = b'{"jsonrpc": "2.0", "ack": true}\n'
+
+
+def _admission_expired(payload: Dict[str, Any]) -> bool:
+    """True when the client's acknowledgement window closed before this was read."""
+    admit_by = payload.get("admit_by_unix_ms")
+    if isinstance(admit_by, bool) or not isinstance(admit_by, (int, float)) or not math.isfinite(admit_by):
+        return False
+    return admit_by / 1000.0 < time.time()
+
+
+def _error_response(code: int, message: str) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}}
+
+
+def _send_response(conn: socket.socket, response: Dict[str, Any]) -> None:
+    try:
+        conn.sendall((json.dumps(response) + "\n").encode("utf-8"))
+    except OSError:
+        pass
+
+
+def _reject_oversized(conn: socket.socket) -> None:
+    """Reply, then discard what is still in flight so the reply is not lost to a reset on close."""
+    _send_response(conn, _error_response(-32600, f"Invalid request: larger than {_MAX_REQUEST_BYTES} bytes"))
+    deadline = time.monotonic() + _CLIENT_READ_SECONDS
+    try:
+        conn.shutdown(socket.SHUT_WR)
+        while time.monotonic() < deadline and conn.recv(65536):
+            pass
+    except OSError:
+        pass
+
+
 def _serve_client(conn: socket.socket) -> None:
     with conn:
         conn.settimeout(_CLIENT_READ_SECONDS)
         data = b""
-        while b"\n" not in data:
-            chunk = conn.recv(65536)
-            if not chunk:
-                return
-            data += chunk
+        try:
+            while b"\n" not in data:
+                if len(data) > _MAX_REQUEST_BYTES:
+                    break
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                data += chunk
+        except socket.timeout:
+            _send_response(conn, _error_response(-32600, "Invalid request: no complete request line was received"))
+            return
+        except OSError:
+            return
         line = data.split(b"\n", 1)[0]
-        payload = json.loads(line.decode("utf-8"))
-        response = _route_request(payload)
-        conn.sendall((json.dumps(response) + "\n").encode("utf-8"))
+        if len(line) > _MAX_REQUEST_BYTES:
+            _reject_oversized(conn)
+            return
+        try:
+            payload = json.loads(line.decode("utf-8"))
+        except ValueError as exc:
+            _send_response(conn, _error_response(-32700, f"Parse error: {exc}"))
+            return
+        if not isinstance(payload, dict):
+            _send_response(conn, _error_response(-32600, "Invalid request: expected a JSON object"))
+            return
+        if "admit_by_unix_ms" in payload:
+            # Only clients that ask for it (they send admit_by_unix_ms) get an
+            # acknowledgement, so older clients still read a single reply line.
+            # It proves the listener thread is alive before any host work is
+            # queued; a host blocked in a native call never gets this far.
+            try:
+                conn.sendall(_ACK_LINE)
+            except OSError:
+                return
+            if _admission_expired(payload):
+                _send_response(conn, _expired_response(payload))
+                return
+        _send_response(conn, _route_request(payload))
 
 
 def _expired_response(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1068,13 +1193,21 @@ def _expired_response(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _requested_timeout(payload: Dict[str, Any]) -> float:
+    """Host budget for a request: the client's ``timeout_sec`` when valid, else the default."""
+    value = payload.get("timeout_sec")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return _REQUEST_TIMEOUT_SECONDS
+    return min(float(value), _MAX_REQUEST_TIMEOUT_SECONDS)
+
+
 def _dispatch_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Queue host work with a deadline; never start a request after it expires."""
     global _ACTIVE_REQUEST
 
     # The sidecar and plugin normally share a machine (and wall clock). Carry
     # expiry across the TCP accept backlog, then use monotonic time locally.
-    remaining = _REQUEST_TIMEOUT_SECONDS
+    remaining = _requested_timeout(payload)
     wire_deadline = payload.get("deadline_unix_ms")
     if wire_deadline is not None:
         try:
@@ -1188,11 +1321,25 @@ def _drain_request_queue() -> None:
                 pending["event"].set()
 
 
+_SO_EXCLUSIVEADDRUSE = getattr(socket, "SO_EXCLUSIVEADDRUSE", -5)
+
+
+def _listener_socket_option() -> int:
+    """Windows lets a second process bind a port that SO_REUSEADDR shares; refuse that."""
+    return _SO_EXCLUSIVEADDRUSE if sys.platform == "win32" else socket.SO_REUSEADDR
+
+
+def _report_listener_failure(host: str, port: int, error: BaseException) -> None:
+    """Surface a listener failure on the ZBrush console even when no bridge log is configured."""
+    print(f"[dcc-mcp-zbrush] socket bridge could not listen on {host}:{port}: {error}")
+    _capture_bootstrap_error("socket_bind", error)
+
+
 def _serve_forever(host: str, port: int) -> None:
     """Accept socket clients on a background listener thread."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.setsockopt(socket.SOL_SOCKET, _listener_socket_option(), 1)
             server.bind((host, port))
             server.listen(5)
             _mark(f"listening {host}:{port}")
@@ -1200,8 +1347,9 @@ def _serve_forever(host: str, port: int) -> None:
             while True:
                 conn, _addr = server.accept()
                 threading.Thread(target=_serve_client, args=(conn,), daemon=True).start()
-    except BaseException:
+    except BaseException as exc:
         _mark("listener failed\n" + traceback.format_exc())
+        _report_listener_failure(host, port, exc)
         raise
 
 

@@ -61,6 +61,7 @@ class TestImportToSceneSkill:
         mock_zbc.exists.return_value = True
         mock_zbc.is_enabled.side_effect = lambda path: path == "Tool:SubTool:Duplicate"
         mock_zbc.get_subtool_count.side_effect = [1, 2, 2]
+        mock_zbc.get_active_subtool_index.return_value = 1
         return mock_zbc
 
     def test_successful_obj_import(self, tmp_path) -> None:
@@ -97,6 +98,7 @@ class TestImportToSceneSkill:
         mock_zbc.freeze.assert_not_called()
         extra = result["context"]["extra"]
         assert (extra["subtool_count_before"], extra["subtool_count_after"]) == (1, 2)
+        assert extra["imported_subtool"] == {"index": 1, "name": "desk"}
 
     def test_first_import_uses_empty_tool_without_duplicate(self, tmp_path) -> None:
         asset_file = tmp_path / "desk.obj"
@@ -104,6 +106,7 @@ class TestImportToSceneSkill:
 
         mock_zbc = self._make_mock_zbc("/ZBrush/desk.ZTL")
         mock_zbc.exists.return_value = False
+        mock_zbc.query_mesh3d.return_value = [0]
         mock_zbc.get_subtool_count.side_effect = [1, 1]
         mod = _load_script("import_to_scene.py")
 
@@ -141,6 +144,59 @@ class TestImportToSceneSkill:
         assert result["error"] == "SUBTOOL_CREATE_FAILED"
         mock_zbc.set_next_filename.assert_not_called()
         mock_zbc.press.assert_called_once_with("Tool:SubTool:Duplicate")
+
+    def test_unavailable_duplicate_never_imports_over_the_active_mesh(self, tmp_path) -> None:
+        asset_file = tmp_path / "desk.obj"
+        asset_file.write_text("# obj placeholder")
+
+        mock_zbc = self._make_mock_zbc()
+        mock_zbc.is_enabled.side_effect = None
+        mock_zbc.is_enabled.return_value = False
+        mock_zbc.query_mesh3d.return_value = [900]
+        mod = _load_script("import_to_scene.py")
+
+        with patch(
+            "dcc_mcp_zbrush._skill_host.run_in_zbrush",
+            lambda embedded, *_a, **_k: embedded(mock_zbc),
+        ):
+            result = mod.import_to_scene(
+                asset_id="arch/desk",
+                variants=[{"local_path": str(asset_file), "format": "obj"}],
+            )
+
+        assert result["success"] is False
+        assert result["error"] == "SUBTOOL_DUPLICATE_UNAVAILABLE"
+        mock_zbc.press.assert_not_called()
+        mock_zbc.set_next_filename.assert_not_called()
+
+    def test_failed_import_deletes_the_duplicate(self, tmp_path) -> None:
+        asset_file = tmp_path / "desk.obj"
+        asset_file.write_text("# obj placeholder")
+
+        mock_zbc = self._make_mock_zbc()
+        mock_zbc.is_enabled.side_effect = lambda path: path in {"Tool:SubTool:Duplicate", "Tool:SubTool:Delete"}
+        mock_zbc.get_subtool_count.side_effect = [1, 2, 2, 1]
+
+        def press(path: str) -> None:
+            if path == "Tool:Import":
+                raise RuntimeError("importer failed")
+
+        mock_zbc.press.side_effect = press
+        mod = _load_script("import_to_scene.py")
+
+        with patch(
+            "dcc_mcp_zbrush._skill_host.run_in_zbrush",
+            lambda embedded, *_a, **_k: embedded(mock_zbc),
+        ):
+            result = mod.import_to_scene(
+                asset_id="arch/desk",
+                variants=[{"local_path": str(asset_file), "format": "obj"}],
+            )
+
+        assert result["success"] is False
+        assert result["error"] == "IMPORT_FAILED"
+        assert result["context"]["extra"]["duplicate_removed"] is True
+        assert mock_zbc.press.call_args_list[-1] == call("Tool:SubTool:Delete")
 
     def test_fbx_path_is_rejected_before_host_dispatch(self, tmp_path) -> None:
         asset_file = tmp_path / "chair.fbx"
@@ -248,6 +304,49 @@ class TestImportToSceneSkill:
         # The whole point: never reach Tool:Import, so the Note never opens.
         mock_zbc.press.assert_not_called()
         mock_zbc.set_next_filename.assert_not_called()
+
+    def test_pentagon_obj_is_never_sent_to_the_host(self, tmp_path) -> None:
+        """The scan runs in the sidecar, so a bad mesh never reaches the bridge."""
+        asset_file = tmp_path / "pentagon.obj"
+        asset_file.write_text("v 0 0 0\nf 1 2 3 4 5\n", encoding="utf-8")
+        mod = _load_script("import_to_scene.py")
+        run_in_zbrush = MagicMock()
+
+        with patch("dcc_mcp_zbrush._skill_host.run_in_zbrush", run_in_zbrush):
+            result = mod.import_to_scene(
+                asset_id="arch/pentagon",
+                variants=[{"local_path": str(asset_file), "format": "obj"}],
+            )
+
+        assert result["error"] == "OBJ_FACE_TOO_LARGE"
+        run_in_zbrush.assert_not_called()
+
+    def test_preflight_runs_before_the_host_call(self, tmp_path) -> None:
+        asset_file = tmp_path / "quad.obj"
+        asset_file.write_text("v 0 0 0\nf 1 2 3 4\n", encoding="utf-8")
+        mod = _load_script("import_to_scene.py")
+        order: list[str] = []
+        real_scan = mod.scan_obj_oversized_faces
+
+        def scan(path):
+            order.append("scan")
+            return real_scan(path)
+
+        def run(embedded, method, **kwargs):
+            order.append("send")
+            return {"success": True, "imported_nodes": ["quad"], "file_path": kwargs["file_path"]}
+
+        with (
+            patch.object(mod, "scan_obj_oversized_faces", scan),
+            patch("dcc_mcp_zbrush._skill_host.run_in_zbrush", run),
+        ):
+            result = mod.import_to_scene(
+                asset_id="arch/quad",
+                variants=[{"local_path": str(asset_file), "format": "obj"}],
+            )
+
+        assert result["success"] is True
+        assert order == ["scan", "send"]
 
     def test_quad_obj_still_imports(self, tmp_path) -> None:
         asset_file = tmp_path / "quad.obj"

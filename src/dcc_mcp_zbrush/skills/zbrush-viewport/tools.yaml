@@ -4,14 +4,15 @@ tools:
       Rotate the active tool around the viewport Y axis and export one PSD
       document frame per angle. Existing frame files with the same prefix are
       replaced only after each staged export succeeds. Restores the original
-      tool transform and optional PolyFrame state while suppressing scripted
-      action feedback.
+      tool transform and PolyFrame state while suppressing scripted action
+      feedback. The host timeout grows with the frame count. Runs as an async job:
+      the call returns a job_id to poll with jobs_get_status.
     source_file: scripts/capture_turntable.py
-    execution: sync
+    execution: async
     job_strategy: monolithic
     affinity: main
     enforce_thread_affinity: true
-    timeout_hint_secs: 180
+    timeout_hint_secs: 1080
     group: core
     annotations:
       destructive_hint: true
@@ -46,7 +47,7 @@ tools:
           type: boolean
           default: false
           description: >-
-            Toggle PolyFrame for viewport captures and restore its previous
+            Turn PolyFrame on for viewport captures and restore its previous
             state afterward. Set bpr_render=false to preserve the overlay.
     output_schema:
       type: object

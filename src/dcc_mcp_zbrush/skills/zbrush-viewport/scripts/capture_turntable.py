@@ -13,6 +13,13 @@ from dcc_mcp_zbrush._skill_host import quiet_ui_actions
 from dcc_mcp_zbrush.api import with_zbrush, zb_error, zb_success
 
 _DEFAULT_ANGLES = tuple(range(0, 360, 30))
+_POLYFRAME_CONTROL = "Transform:PolyF"
+_SECONDS_PER_FRAME = 15.0
+_MIN_TIMEOUT_SECONDS = 60.0
+
+
+def _frame_timeout(frame_count: int) -> float:
+    return max(_MIN_TIMEOUT_SECONDS, _SECONDS_PER_FRAME * frame_count)
 
 
 def _validate(
@@ -55,6 +62,8 @@ def _capture(
     required = ["Document:Export", "Transform:Edit"]
     if bpr_render:
         required.append("Render:BPR")
+    if polyframe:
+        required.append(_POLYFRAME_CONTROL)
     missing = [control for control in required if not zbc.exists(control)]
     if missing:
         raise RuntimeError(f"Missing required ZBrush controls: {', '.join(missing)}")
@@ -69,13 +78,13 @@ def _capture(
     if len(base_transform) != 9:
         raise RuntimeError("ZBrush returned an invalid tool transform")
     staged: list[tuple[str, str, float]] = []
-    polyframe_toggled = False
+    original_polyframe = None
     try:
         with quiet_ui_actions(zbc):
             try:
                 if polyframe:
-                    zbc.press_key("SHIFT+F", lambda: None)
-                    polyframe_toggled = True
+                    original_polyframe = int(bool(zbc.get(_POLYFRAME_CONTROL)))
+                    zbc.set(_POLYFRAME_CONTROL, 1)
                 for index, angle in enumerate(angles):
                     zbc.set_transform(
                         x_rotate=base_transform[6],
@@ -99,8 +108,8 @@ def _capture(
                 try:
                     zbc.set_transform(*base_transform)
                 finally:
-                    if polyframe_toggled:
-                        zbc.press_key("SHIFT+F", lambda: None)
+                    if original_polyframe is not None:
+                        zbc.set(_POLYFRAME_CONTROL, original_polyframe)
                 zbc.update(redraw_ui=True)
 
         frames = []
@@ -140,6 +149,7 @@ def capture_turntable(
         lambda zbc: _capture(zbc, abs_dir, normalized, prefix, bpr_render, polyframe),
         "capture_turntable",
         allow_domain_failure=True,
+        bridge_timeout=_frame_timeout(len(normalized)),
         output_dir=abs_dir,
         angles=normalized,
         prefix=prefix,

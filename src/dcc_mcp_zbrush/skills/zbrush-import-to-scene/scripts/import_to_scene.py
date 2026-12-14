@@ -20,10 +20,12 @@ from dcc_mcp_zbrush._obj_preflight import (
     obj_preflight_unverifiable_error,
     scan_obj_oversized_faces,
 )
-from dcc_mcp_zbrush._skill_host import run_quiet_ui, subtool_name_from_path
+from dcc_mcp_zbrush._skill_host import discard_duplicate_subtool, run_quiet_ui, subtool_name_from_path
 from dcc_mcp_zbrush.api import with_zbrush, zb_error, zb_success
 
 _SUPPORTED_FORMATS = {AssetFormat.OBJ, AssetFormat.UNKNOWN}
+_DUPLICATE_CONTROL = "Tool:SubTool:Duplicate"
+_MAX_LOWER_RES_STEPS = 16
 
 
 def _is_supported_variant(variant: AssetFileVariant) -> bool:
@@ -41,6 +43,13 @@ def _pick_variant(variants: List[AssetFileVariant]) -> Optional[AssetFileVariant
     return variants[0] if variants else None
 
 
+def _active_mesh_is_empty(zbc: Any) -> bool:
+    try:
+        return int(zbc.query_mesh3d(0)[0]) == 0
+    except Exception:
+        return False
+
+
 def _import(zbc: Any, file_path: str) -> Dict[str, Any]:
     abs_path = os.path.abspath(file_path)
     if not os.path.isfile(abs_path):
@@ -50,39 +59,58 @@ def _import(zbc: Any, file_path: str) -> Dict[str, Any]:
             "error": "FILE_NOT_FOUND",
             "imported_nodes": [],
         }
-    # A face with more than four vertices makes ZBrush's OBJ importer raise a
-    # blocking Note. While it is open the main thread holds the GIL and the
-    # bridge cannot answer, so refuse before pressing Tool:Import.
-    preflight = scan_obj_oversized_faces(abs_path)
-    if not preflight["ok"]:
-        return obj_preflight_unverifiable_error(preflight)
-    if preflight["oversized"]:
-        return obj_preflight_error(preflight)
-    subtool_count_before = int(zbc.get_subtool_count())
-    duplicate_failed = False
-
-    def import_obj() -> None:
-        nonlocal duplicate_failed
-        if zbc.exists("Tool:SubTool:Duplicate") and zbc.is_enabled("Tool:SubTool:Duplicate"):
-            zbc.press("Tool:SubTool:Duplicate")
-            if int(zbc.get_subtool_count()) != subtool_count_before + 1:
-                duplicate_failed = True
-                return
-            while zbc.exists("Tool:Geometry:Lower Res") and zbc.is_enabled("Tool:Geometry:Lower Res"):
-                zbc.press("Tool:Geometry:Lower Res")
-            if zbc.exists("Tool:Geometry:Del Higher") and zbc.is_enabled("Tool:Geometry:Del Higher"):
-                zbc.press("Tool:Geometry:Del Higher")
-        zbc.set_next_filename(abs_path)
-        zbc.press("Tool:Import")
-
-    run_quiet_ui(zbc, import_obj)
-    if duplicate_failed:
+    can_duplicate = zbc.exists(_DUPLICATE_CONTROL) and zbc.is_enabled(_DUPLICATE_CONTROL)
+    if not can_duplicate and not _active_mesh_is_empty(zbc):
         return {
             "success": False,
-            "message": "ZBrush did not create an import target subtool",
-            "error": "SUBTOOL_CREATE_FAILED",
+            "message": (
+                f"{_DUPLICATE_CONTROL} is unavailable and the active subtool has geometry; "
+                "refusing to import over it"
+            ),
+            "error": "SUBTOOL_DUPLICATE_UNAVAILABLE",
             "imported_nodes": [],
         }
+    subtool_count_before = int(zbc.get_subtool_count())
+    failure: Optional[Dict[str, Any]] = None
+
+    def import_obj() -> None:
+        nonlocal failure
+        if can_duplicate:
+            zbc.press(_DUPLICATE_CONTROL)
+            if int(zbc.get_subtool_count()) != subtool_count_before + 1:
+                failure = {
+                    "success": False,
+                    "message": "ZBrush did not create an import target subtool",
+                    "error": "SUBTOOL_CREATE_FAILED",
+                    "imported_nodes": [],
+                }
+                return
+        try:
+            if can_duplicate:
+                lowered = 0
+                while zbc.exists("Tool:Geometry:Lower Res") and zbc.is_enabled("Tool:Geometry:Lower Res"):
+                    if lowered >= _MAX_LOWER_RES_STEPS:
+                        raise RuntimeError(f"Lower Res did not finish after {_MAX_LOWER_RES_STEPS} presses")
+                    zbc.press("Tool:Geometry:Lower Res")
+                    lowered += 1
+                if zbc.exists("Tool:Geometry:Del Higher") and zbc.is_enabled("Tool:Geometry:Del Higher"):
+                    zbc.press("Tool:Geometry:Del Higher")
+            zbc.set_next_filename(abs_path)
+            zbc.press("Tool:Import")
+        except Exception as exc:
+            if not can_duplicate:
+                raise
+            failure = {
+                "success": False,
+                "message": f"ZBrush could not import {abs_path}: {exc}",
+                "error": "IMPORT_FAILED",
+                "imported_nodes": [],
+                "duplicate_removed": discard_duplicate_subtool(zbc, subtool_count_before),
+            }
+
+    run_quiet_ui(zbc, import_obj)
+    if failure is not None:
+        return failure
     subtool_count_after = int(zbc.get_subtool_count())
     active_path = str(zbc.get_active_tool_path() or "")
     subtool_name = subtool_name_from_path(active_path)
@@ -90,6 +118,7 @@ def _import(zbc: Any, file_path: str) -> Dict[str, Any]:
         "success": True,
         "file_path": abs_path,
         "imported_nodes": [subtool_name] if subtool_name else [],
+        "imported_subtool": {"index": int(zbc.get_active_subtool_index()), "name": subtool_name},
         "subtool_count_before": subtool_count_before,
         "subtool_count_after": subtool_count_after,
         "active_tool_path": active_path,
@@ -142,7 +171,7 @@ def import_to_scene(
         )
 
     warnings = []
-    payload = run_in_zbrush(
+    payload = _preflight_failure(variant.local_path) or run_in_zbrush(
         lambda zbc: _import(zbc, variant.local_path),
         "import_to_scene",
         allow_domain_failure=True,
@@ -155,7 +184,7 @@ def import_to_scene(
             imported_nodes=[],
             warnings=warnings,
             error_message=payload.get("message", "Import failed"),
-            extra={"preflight": payload["preflight"]} if "preflight" in payload else {},
+            extra={key: payload[key] for key in ("preflight", "duplicate_removed") if key in payload},
         )
         return zb_error(
             result.error_message or "Import failed",
@@ -177,6 +206,7 @@ def import_to_scene(
             "asset_id": asset_id,
             "file_path": payload.get("file_path", variant.local_path),
             "active_tool_path": payload.get("active_tool_path", ""),
+            "imported_subtool": payload.get("imported_subtool"),
             "subtool_count_before": payload.get("subtool_count_before"),
             "subtool_count_after": payload.get("subtool_count_after"),
         },

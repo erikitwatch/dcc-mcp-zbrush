@@ -10,13 +10,18 @@ import json
 import logging
 import socket
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
+
+from dcc_mcp_zbrush import _env
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9876
 DEFAULT_TIMEOUT_SEC = 610.0
+# Client wait beyond a caller-supplied host budget, so the plugin's own
+# timeout reply arrives before the socket gives up.
+CLIENT_TIMEOUT_MARGIN_SEC = 10.0
 PING_TIMEOUT_SEC = 3.0
 
 # Busy retries. ZBrush services one SDK request at a time, so a concurrent call
@@ -74,6 +79,10 @@ class ZBrushNotAvailableError(ConnectionError):
     """Raised when the ZBrush socket plugin is not reachable."""
 
 
+class _AckTimeout(TimeoutError):
+    """The plugin did not acknowledge a submitted request in time."""
+
+
 # ``_send`` marks any exception raised *after* the TCP connection is established
 # (i.e. during sendall/recv). At that point the request may already be on the
 # wire, so the host may be running it and the outcome is unknown. A failure from
@@ -95,6 +104,24 @@ def _is_post_connect(exc: BaseException) -> bool:
     return bool(getattr(exc, _POST_CONNECT_STAGE, False))
 
 
+def _recv_line(sock: socket.socket, pending: bytes) -> Tuple[bytes, bytes]:
+    while b"\n" not in pending:
+        part = sock.recv(65536)
+        if not part:
+            break
+        pending += part
+    line, _sep, rest = pending.partition(b"\n")
+    return line, rest
+
+
+def _is_ack(line: bytes) -> bool:
+    try:
+        message = json.loads(line.decode("utf-8"))
+    except ValueError:
+        return False
+    return isinstance(message, dict) and message.get("ack") is True and not ({"result", "error"} & message.keys())
+
+
 class SocketBridge:
     """Minimal TCP JSON-RPC client for the ZBrush MCP socket plugin."""
 
@@ -106,6 +133,7 @@ class SocketBridge:
         busy_retries: int = DEFAULT_BUSY_RETRIES,
         busy_backoff_sec: float = DEFAULT_BUSY_BACKOFF_SEC,
         busy_backoff_max_sec: float = DEFAULT_BUSY_BACKOFF_MAX_SEC,
+        ack_timeout: Optional[float] = None,
     ) -> None:
         self._host = host
         self._port = port
@@ -113,6 +141,10 @@ class SocketBridge:
         self._busy_retries = max(0, int(busy_retries))
         self._busy_backoff_sec = max(0.0, float(busy_backoff_sec))
         self._busy_backoff_max_sec = max(self._busy_backoff_sec, float(busy_backoff_max_sec))
+        self._ack_timeout = _env.resolve_ack_timeout(ack_timeout)
+        # Learned from ping: only a plugin that advertises acks is held to the
+        # short acknowledgement deadline, so an older plugin keeps working.
+        self._ack_supported = False
         self._connected = False
 
     @property
@@ -202,6 +234,7 @@ class SocketBridge:
                 "error": f"Unexpected ping result: {result!r}",
             }
 
+        self._ack_supported = bool(result.get("ack"))
         busy = bool(result.get("busy"))
         active_method = result.get("active_method")
         if busy:
@@ -226,8 +259,11 @@ class SocketBridge:
     def is_connected(self) -> bool:
         return self._connected
 
-    def call(self, method: str, **params: Any) -> Any:
+    def call(self, method: str, timeout: Optional[float] = None, **params: Any) -> Any:
         """Send one RPC and return its result, waiting out a busy host.
+
+        ``timeout`` raises the host budget in seconds for a long operation; it
+        defaults to the bridge timeout.
 
         ZBrush services one SDK request at a time, so a concurrent call is
         refused with ``-32001`` and marked retryable. Retrying here is what
@@ -236,21 +272,29 @@ class SocketBridge:
         attempts = self._busy_retries + 1
         for attempt in range(attempts):
             try:
-                return self._call_once(method, **params)
+                return self._call_once(method, timeout=timeout, **params)
             except ZBrushBridgeError as exc:
                 if not self._is_retryable_busy(exc) or attempt == attempts - 1:
                     raise
                 self._sleep_before_retry(attempt)
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def _call_once(self, method: str, **params: Any) -> Any:
+    def _call_once(self, method: str, timeout: Optional[float] = None, **params: Any) -> Any:
         payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        wait = self._timeout if timeout is None else float(timeout) + CLIENT_TIMEOUT_MARGIN_SEC
         # Carry the caller's wall-clock deadline across a delayed TCP accept. The
         # plugin drops requests already expired in the kernel backlog before the
         # main-thread pump starts host work; older plugins ignore this field.
         submitted = method != "ping"
+        ack_timeout = self._ack_timeout if submitted and self._ack_supported else None
         if submitted:
-            payload["deadline_unix_ms"] = (time.time() + self._timeout) * 1000
+            payload["deadline_unix_ms"] = (time.time() + wait) * 1000
+            if timeout is not None:
+                payload["timeout_sec"] = float(timeout)
+        if ack_timeout is not None:
+            # A plugin that reads this request after the acknowledgement window
+            # drops it, so an unacknowledged request can never run later.
+            payload["admit_by_unix_ms"] = (time.time() + ack_timeout) * 1000
 
         def unknown_outcome(reason: str) -> ZBrushBridgeError:
             # Once a real method is on the wire the host may already be running
@@ -265,7 +309,28 @@ class SocketBridge:
             )
 
         try:
-            raw = self._send(json.dumps(payload).encode("utf-8"))
+            send_options: Dict[str, float] = {}
+            if timeout is not None:
+                send_options["timeout"] = wait
+            if ack_timeout is not None:
+                send_options["ack_timeout"] = ack_timeout
+            raw = self._send(json.dumps(payload).encode("utf-8"), **send_options)
+        except _AckTimeout as exc:
+            # The plugin never read the request, so nothing reached ZBrush's
+            # main thread and the call is safe to replay once the block clears.
+            self._connected = False
+            raise ZBrushBlockedError(
+                f"ZBrush did not acknowledge {method} within {ack_timeout:g}s. {_BLOCKED_DETAIL}",
+                detail={
+                    "status": STATUS_BLOCKED,
+                    "message": _BLOCKED_DETAIL,
+                    "endpoint": self.endpoint,
+                    "timeout_sec": ack_timeout,
+                    "active_method": method,
+                    "retryable": True,
+                    "request_executed": False,
+                },
+            ) from exc
         except (TimeoutError, socket.timeout) as exc:
             # The host stopped answering (or a dialog/native call holds it) after
             # the request was sent: its work may still be in flight.
@@ -339,7 +404,12 @@ class SocketBridge:
             raise ZBrushBridgeError(f"Unexpected get_scene_info result: {result!r}")
         return result
 
-    def _send(self, data: bytes, timeout: Optional[float] = None) -> bytes:
+    def _send(
+        self,
+        data: bytes,
+        timeout: Optional[float] = None,
+        ack_timeout: Optional[float] = None,
+    ) -> bytes:
         # The timeout is a parameter, never instance state: probes and normal
         # calls run concurrently, and temporarily rewriting self._timeout would
         # let one path hand the other a 3-second deadline (or leak it for good).
@@ -348,25 +418,31 @@ class SocketBridge:
         # byte reached the host. Everything from sendall onward is *on the
         # wire*; any exception there is marked so _call_once()/probe() can
         # treat the request as possibly submitted instead of guessing by type.
-        sock = socket.create_connection(
-            (self._host, self._port),
-            timeout=self._timeout if timeout is None else timeout,
-        )
+        #
+        # With ``ack_timeout`` the first reply line is an acknowledgement that
+        # the plugin read the request. It is awaited briefly, then the result is
+        # awaited for the full timeout. A first line that is already a result
+        # comes from a plugin that does not acknowledge, and is returned as is.
+        full_timeout = self._timeout if timeout is None else timeout
+        sock = socket.create_connection((self._host, self._port), timeout=full_timeout)
         with sock:
-            chunks: list[bytes] = []
             try:
                 sock.sendall(data + b"\n")
-                while True:
-                    part = sock.recv(65536)
-                    if not part:
-                        break
-                    chunks.append(part)
-                    if b"\n" in part:
-                        break
+                if ack_timeout is not None:
+                    sock.settimeout(ack_timeout)
+                try:
+                    line, rest = _recv_line(sock, b"")
+                except (TimeoutError, socket.timeout) as exc:
+                    if ack_timeout is not None:
+                        raise _AckTimeout(str(exc)) from exc
+                    raise
+                if ack_timeout is not None and _is_ack(line):
+                    sock.settimeout(full_timeout)
+                    line, _rest = _recv_line(sock, rest)
             except Exception as exc:
                 _mark_post_connect(exc)
                 raise
-        return b"".join(chunks).split(b"\n", 1)[0]
+        return line
 
     def __enter__(self) -> "SocketBridge":
         self.connect()

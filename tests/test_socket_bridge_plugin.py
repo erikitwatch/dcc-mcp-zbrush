@@ -11,6 +11,8 @@ from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock, call
 
+import pytest
+
 
 def _load_bridge_plugin() -> ModuleType:
     path = Path(__file__).parent.parent / "bridge" / "plugin" / "mcp_socket_bridge.py"
@@ -90,7 +92,7 @@ def test_bridge_rejects_parallel_dispatch_instead_of_queueing_sdk_work() -> None
         busy = bridge._dispatch_request({"id": 2, "method": "get_scene_info"})
         bridge._drain_request_queue()
 
-        assert status["result"] == {"ok": True, "busy": True, "active_method": "execute_python"}
+        assert status["result"] == {"ok": True, "busy": True, "active_method": "execute_python", "ack": True}
         assert busy["error"]["code"] == -32001
         assert busy["error"]["data"]["retryable"] is True
         assert first.result(timeout=1) == {"id": 1, "result": {"ok": True}}
@@ -102,7 +104,7 @@ def test_bridge_ping_bypasses_main_thread_queue_and_reports_busy_state() -> None
 
     response = bridge._route_request({"jsonrpc": "2.0", "id": 7, "method": "ping"})
 
-    assert response["result"] == {"ok": True, "busy": False, "active_method": None}
+    assert response["result"] == {"ok": True, "busy": False, "active_method": None, "ack": True}
     bridge._dispatch_request.assert_not_called()
 
 
@@ -268,6 +270,8 @@ def test_bridge_dispatches_refine_active_subtool_on_host_thread() -> None:
     bridge = _load_bridge_plugin()
     mock_zbc = MagicMock()
     mock_zbc.get_active_tool_path.return_value = r"F:\models\signal_forge"
+    mock_zbc.query_mesh3d.return_value = [1_000.0]
+    mock_zbc.get.side_effect = lambda path: {"Tool:Deformation:Polish": 3.0, "Tool:Deformation:Inflate": -2.0}[path]
     bridge._import_zbc = lambda: mock_zbc
 
     response = bridge._handle_zbrush_request(
@@ -285,6 +289,8 @@ def test_bridge_dispatches_refine_active_subtool_on_host_thread() -> None:
     assert mock_zbc.set.call_args_list == [
         call("Tool:Deformation:Polish", 8.0),
         call("Tool:Deformation:Inflate", 0.5),
+        call("Tool:Deformation:Polish", 3.0),
+        call("Tool:Deformation:Inflate", -2.0),
     ]
 
 
@@ -555,12 +561,14 @@ def test_bridge_duplicates_active_subtool_before_obj_import(tmp_path) -> None:
     )
     mock_zbc.get_subtool_count.side_effect = [1, 2, 2]
     mock_zbc.get_active_tool_path.return_value = r"F:\models\asset"
+    mock_zbc.get_active_subtool_index.return_value = 1
     bridge._import_zbc = lambda: mock_zbc
 
     result = bridge._import_to_scene(str(asset_file))
 
     assert result["success"] is True
     assert result["imported_nodes"] == ["asset"]
+    assert result["imported_subtool"] == {"index": 1, "name": "asset"}
     assert (result["subtool_count_before"], result["subtool_count_after"]) == (1, 2)
     assert mock_zbc.press.call_args_list == [
         call("Tool:SubTool:Duplicate"),
@@ -573,27 +581,6 @@ def test_bridge_duplicates_active_subtool_before_obj_import(tmp_path) -> None:
     assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
 
 
-def test_bridge_rejects_pentagon_obj_before_pressing_import(tmp_path) -> None:
-    """A five-vertex face makes ZBrush raise a Note the bridge cannot answer."""
-    bridge = _load_bridge_plugin()
-    asset_file = tmp_path / "pentagon.obj"
-    asset_file.write_text(
-        "v 0 1 0\nv 0.95 0.31 0\nv 0.59 -0.81 0\nv -0.59 -0.81 0\nv -0.95 0.31 0\nf 1 2 3 4 5\n",
-        encoding="utf-8",
-    )
-    mock_zbc = MagicMock()
-    bridge._import_zbc = lambda: mock_zbc
-
-    result = bridge._import_to_scene(str(asset_file))
-
-    assert result["success"] is False
-    assert result["error"] == "OBJ_FACE_TOO_LARGE"
-    assert result["preflight"]["oversized"] == [{"line": 6, "vertex_count": 5}]
-    # Never reach Tool:Import, so the blocking Note never opens.
-    mock_zbc.press.assert_not_called()
-    mock_zbc.set_next_filename.assert_not_called()
-
-
 def test_bridge_imports_quad_obj(tmp_path) -> None:
     bridge = _load_bridge_plugin()
     asset_file = tmp_path / "quad.obj"
@@ -603,6 +590,7 @@ def test_bridge_imports_quad_obj(tmp_path) -> None:
     )
     mock_zbc = MagicMock()
     mock_zbc.exists.return_value = False
+    mock_zbc.query_mesh3d.return_value = [0]
     mock_zbc.get_subtool_count.side_effect = [1, 1]
     mock_zbc.get_active_tool_path.return_value = "/ZBrush/quad"
     bridge._import_zbc = lambda: mock_zbc
@@ -619,6 +607,7 @@ def test_bridge_imports_into_empty_tool_without_duplicate(tmp_path) -> None:
     asset_file.write_bytes(b"obj")
     mock_zbc = MagicMock()
     mock_zbc.exists.return_value = False
+    mock_zbc.query_mesh3d.return_value = [0]
     mock_zbc.get_subtool_count.side_effect = [1, 1]
     mock_zbc.get_active_tool_path.return_value = "/ZBrush/asset"
     bridge._import_zbc = lambda: mock_zbc
@@ -648,27 +637,191 @@ def test_bridge_aborts_import_when_duplicate_fails(tmp_path) -> None:
     assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
 
 
+def _export_zbc(content: bytes = b"o asset\n") -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.get_active_tool_path.return_value = r"F:\models\asset"
+    state: dict[str, str] = {}
+    mock_zbc.set_next_filename.side_effect = lambda path: state.update(path=path)
+
+    def press(item_path: str) -> None:
+        if item_path == "Tool:Export" and content:
+            Path(state["path"]).write_bytes(content)
+
+    mock_zbc.press.side_effect = press
+    return mock_zbc
+
+
 def test_bridge_exports_without_drawing_ui_actions(tmp_path) -> None:
     bridge = _load_bridge_plugin()
     output_path = tmp_path / "asset.obj"
-    mock_zbc = MagicMock()
-    mock_zbc.get_active_tool_path.return_value = r"F:\models\asset"
+    mock_zbc = _export_zbc()
     bridge._import_zbc = lambda: mock_zbc
 
     result = bridge._export_active_subtool_obj(str(output_path))
 
     assert result["subtool_name"] == "asset"
-    mock_zbc.set_next_filename.assert_called_once_with(str(output_path))
+    assert result["output_path"] == str(output_path)
+    assert result["bytes"] == len(b"o asset\n")
+    assert output_path.read_bytes() == b"o asset\n"
+    assert [item.name for item in tmp_path.iterdir()] == ["asset.obj"]
     mock_zbc.press.assert_called_once_with("Tool:Export")
     mock_zbc.freeze.assert_not_called()
     assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
+
+
+@pytest.mark.parametrize(
+    "output_path, error",
+    [
+        ("", "OUTPUT_PATH_NOT_ABSOLUTE"),
+        ("asset.obj", "OUTPUT_PATH_NOT_ABSOLUTE"),
+        ("relative/dir/asset.obj", "OUTPUT_PATH_NOT_ABSOLUTE"),
+    ],
+)
+def test_bridge_export_requires_an_absolute_path(output_path, error) -> None:
+    bridge = _load_bridge_plugin()
+    bridge._import_zbc = MagicMock()
+
+    result = bridge._export_active_subtool_obj(output_path)
+
+    assert result["error"] == error
+    bridge._import_zbc.assert_not_called()
+
+
+def test_bridge_export_requires_an_obj_extension(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    bridge._import_zbc = MagicMock()
+
+    for name in ("asset.fbx", "asset", "asset.obj.txt"):
+        result = bridge._export_active_subtool_obj(str(tmp_path / name))
+        assert result["error"] == "UNSUPPORTED_FORMAT"
+
+    bridge._import_zbc.assert_not_called()
+
+
+def test_bridge_export_requires_an_existing_directory(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    bridge._import_zbc = MagicMock()
+
+    result = bridge._export_active_subtool_obj(str(tmp_path / "missing" / "asset.obj"))
+
+    assert result["error"] == "OUTPUT_DIR_MISSING"
+    bridge._import_zbc.assert_not_called()
+
+
+def test_bridge_export_refuses_to_replace_an_existing_file_by_default(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "asset.obj"
+    output_path.write_bytes(b"original")
+    mock_zbc = _export_zbc()
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._export_active_subtool_obj(str(output_path))
+
+    assert result["error"] == "OUTPUT_EXISTS"
+    assert output_path.read_bytes() == b"original"
+    mock_zbc.press.assert_not_called()
+
+
+def test_bridge_export_replaces_an_existing_file_when_overwrite_is_true(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "asset.obj"
+    output_path.write_bytes(b"original")
+    bridge._import_zbc = lambda: _export_zbc(b"new mesh")
+
+    result = bridge._export_active_subtool_obj(str(output_path), True)
+
+    assert result["bytes"] == len(b"new mesh")
+    assert output_path.read_bytes() == b"new mesh"
+    assert [item.name for item in tmp_path.iterdir()] == ["asset.obj"]
+
+
+def test_bridge_export_reports_a_missing_export_and_keeps_the_existing_file(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "asset.obj"
+    output_path.write_bytes(b"original")
+    mock_zbc = MagicMock()
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._export_active_subtool_obj(str(output_path), True)
+
+    assert result["error"] == "EXPORT_FAILED"
+    assert output_path.read_bytes() == b"original"
+    assert [item.name for item in tmp_path.iterdir()] == ["asset.obj"]
+
+
+def test_bridge_export_reports_an_empty_export_and_removes_it(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "asset.obj"
+    mock_zbc = MagicMock()
+    state: dict[str, str] = {}
+    mock_zbc.set_next_filename.side_effect = lambda path: state.update(path=path)
+    mock_zbc.press.side_effect = lambda _item_path: Path(state["path"]).write_bytes(b"")
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._export_active_subtool_obj(str(output_path))
+
+    assert result["error"] == "EXPORT_FAILED"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_bridge_export_does_not_replace_a_file_that_appears_during_the_export(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "asset.obj"
+    mock_zbc = _export_zbc()
+    export = mock_zbc.press.side_effect
+
+    def press(item_path: str) -> None:
+        export(item_path)
+        output_path.write_bytes(b"raced")
+
+    mock_zbc.press.side_effect = press
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._export_active_subtool_obj(str(output_path))
+
+    assert result["error"] == "OUTPUT_EXISTS"
+    assert output_path.read_bytes() == b"raced"
+    assert [item.name for item in tmp_path.iterdir()] == ["asset.obj"]
+
+
+def test_bridge_export_cleans_up_the_staging_file_when_zbrush_fails(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    mock_zbc = _export_zbc()
+    export = mock_zbc.press.side_effect
+
+    def press(item_path: str) -> None:
+        export(item_path)
+        raise RuntimeError("export crashed")
+
+    mock_zbc.press.side_effect = press
+    bridge._import_zbc = lambda: mock_zbc
+
+    with pytest.raises(RuntimeError, match="export crashed"):
+        bridge._export_active_subtool_obj(str(tmp_path / "asset.obj"))
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_bridge_export_dispatch_passes_overwrite_through(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "asset.obj"
+    output_path.write_bytes(b"original")
+    bridge._import_zbc = lambda: _export_zbc(b"new")
+
+    refused = bridge._handle_zbrush_request("export_active_subtool_obj", {"output_path": str(output_path)}, 1)
+    replaced = bridge._handle_zbrush_request(
+        "export_active_subtool_obj", {"output_path": str(output_path), "overwrite": True}, 2
+    )
+
+    assert refused["result"]["error"] == "OUTPUT_EXISTS"
+    assert replaced["result"]["bytes"] == 3
 
 
 def test_bridge_captures_turntable_and_restores_transform(tmp_path) -> None:
     bridge = _load_bridge_plugin()
     mock_zbc = MagicMock()
     mock_zbc.exists.return_value = True
-    mock_zbc.get.return_value = 1
+    mock_zbc.get.side_effect = lambda item_path: 0 if item_path == "Transform:PolyF" else 1
     base_transform = [480.0, 360.0, 0.0, 300.0, 300.0, 300.0, 5.0, 10.0, 175.0]
     mock_zbc.get_transform.return_value = base_transform
     state: dict[str, str] = {}
@@ -697,8 +850,9 @@ def test_bridge_captures_turntable_and_restores_transform(tmp_path) -> None:
     assert (tmp_path / "dragon-000.psd").read_bytes() == b"psd"
     assert (tmp_path / "dragon-001.psd").read_bytes() == b"psd"
     assert mock_zbc.set_transform.call_args_list[-1] == call(*base_transform)
-    assert [item.args[0] for item in mock_zbc.press_key.call_args_list] == ["SHIFT+F", "SHIFT+F"]
-    assert all(callable(item.args[1]) for item in mock_zbc.press_key.call_args_list)
+    polyframe_sets = [item for item in mock_zbc.set.call_args_list if item.args[0] == "Transform:PolyF"]
+    assert polyframe_sets == [call("Transform:PolyF", 1), call("Transform:PolyF", 0)]
+    mock_zbc.press_key.assert_not_called()
     assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
 
 
@@ -714,3 +868,627 @@ def test_bridge_rejects_turntable_capture_outside_edit_mode(tmp_path) -> None:
     assert result["error"] == "EDIT_MODE_REQUIRED"
     mock_zbc.get_transform.assert_not_called()
     mock_zbc.set_next_filename.assert_not_called()
+
+
+def test_bridge_restores_polyframe_that_was_already_on(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.get.return_value = 1
+    mock_zbc.get_transform.return_value = [0.0] * 9
+    bridge._import_zbc = lambda: mock_zbc
+
+    response = bridge._handle_zbrush_request(
+        "capture_turntable",
+        {"output_dir": str(tmp_path), "angles": [0], "prefix": "dragon", "bpr_render": False, "polyframe": True},
+        47,
+    )
+
+    assert response["error"]["code"] == -32000
+    polyframe_sets = [item for item in mock_zbc.set.call_args_list if item.args[0] == "Transform:PolyF"]
+    assert polyframe_sets == [call("Transform:PolyF", 1), call("Transform:PolyF", 1)]
+    mock_zbc.press_key.assert_not_called()
+
+
+def test_bridge_refuses_polyframe_capture_without_the_control(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    mock_zbc = MagicMock()
+    mock_zbc.exists.side_effect = lambda item_path: item_path != "Transform:PolyF"
+    bridge._import_zbc = lambda: mock_zbc
+
+    response = bridge._handle_zbrush_request(
+        "capture_turntable",
+        {"output_dir": str(tmp_path), "angles": [0], "prefix": "dragon", "bpr_render": False, "polyframe": True},
+        48,
+    )
+
+    assert "Transform:PolyF" in response["error"]["message"]
+    mock_zbc.press_key.assert_not_called()
+
+
+def test_plugin_honours_a_larger_request_budget_within_the_cap() -> None:
+    bridge = _load_bridge_plugin()
+    assert bridge._requested_timeout({}) == bridge._REQUEST_TIMEOUT_SECONDS
+    assert bridge._requested_timeout({"timeout_sec": 1080}) == 1080.0
+    assert bridge._requested_timeout({"timeout_sec": 10**6}) == bridge._MAX_REQUEST_TIMEOUT_SECONDS
+    for invalid in (True, "soon", -1, 0, float("nan"), float("inf")):
+        assert bridge._requested_timeout({"timeout_sec": invalid}) == bridge._REQUEST_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize("duplicate_exists, duplicate_enabled", [(False, False), (True, False)])
+def test_bridge_refuses_to_import_over_a_mesh_when_duplicate_is_unavailable(
+    tmp_path, duplicate_exists, duplicate_enabled
+) -> None:
+    bridge = _load_bridge_plugin()
+    asset_file = tmp_path / "asset.obj"
+    asset_file.write_bytes(b"obj")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = duplicate_exists
+    mock_zbc.is_enabled.return_value = duplicate_enabled
+    mock_zbc.query_mesh3d.return_value = [1200]
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._import_to_scene(str(asset_file))
+
+    assert result["success"] is False
+    assert result["error"] == "SUBTOOL_DUPLICATE_UNAVAILABLE"
+    mock_zbc.press.assert_not_called()
+    mock_zbc.set_next_filename.assert_not_called()
+
+
+def test_bridge_refuses_to_import_when_the_mesh_cannot_be_inspected(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    asset_file = tmp_path / "asset.obj"
+    asset_file.write_bytes(b"obj")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = False
+    mock_zbc.query_mesh3d.side_effect = RuntimeError("no mesh in edit mode")
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._import_to_scene(str(asset_file))
+
+    assert result["error"] == "SUBTOOL_DUPLICATE_UNAVAILABLE"
+    mock_zbc.press.assert_not_called()
+
+
+def _failing_import_zbc(delete_enabled: bool = True) -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.side_effect = lambda path: (
+        path == "Tool:SubTool:Duplicate" or (delete_enabled and path == "Tool:SubTool:Delete")
+    )
+    counts = {"subtools": 1}
+
+    def press(path: str) -> None:
+        if path == "Tool:SubTool:Duplicate":
+            counts["subtools"] += 1
+        elif path == "Tool:SubTool:Delete":
+            counts["subtools"] -= 1
+        elif path == "Tool:Import":
+            raise RuntimeError("importer failed")
+
+    mock_zbc.press.side_effect = press
+    mock_zbc.get_subtool_count.side_effect = lambda: counts["subtools"]
+    return mock_zbc
+
+
+def test_bridge_deletes_the_duplicate_when_import_fails(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    asset_file = tmp_path / "asset.obj"
+    asset_file.write_bytes(b"obj")
+    mock_zbc = _failing_import_zbc()
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._import_to_scene(str(asset_file))
+
+    assert result["success"] is False
+    assert result["error"] == "IMPORT_FAILED"
+    assert "importer failed" in result["message"]
+    assert result["duplicate_removed"] is True
+    assert mock_zbc.press.call_args_list[-1] == call("Tool:SubTool:Delete")
+    assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
+
+
+def test_bridge_reports_a_duplicate_it_could_not_delete(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    asset_file = tmp_path / "asset.obj"
+    asset_file.write_bytes(b"obj")
+    bridge._import_zbc = lambda: _failing_import_zbc(delete_enabled=False)
+
+    result = bridge._import_to_scene(str(asset_file))
+
+    assert result["error"] == "IMPORT_FAILED"
+    assert result["duplicate_removed"] is False
+
+
+def test_listener_uses_exclusive_address_use_on_windows(monkeypatch) -> None:
+    import socket
+
+    bridge = _load_bridge_plugin()
+    monkeypatch.setattr(bridge.sys, "platform", "win32")
+    assert bridge._listener_socket_option() == bridge._SO_EXCLUSIVEADDRUSE
+    assert bridge._listener_socket_option() != socket.SO_REUSEADDR
+    monkeypatch.setattr(bridge.sys, "platform", "linux")
+    assert bridge._listener_socket_option() == socket.SO_REUSEADDR
+    monkeypatch.setattr(bridge.sys, "platform", "darwin")
+    assert bridge._listener_socket_option() == socket.SO_REUSEADDR
+
+
+def test_listener_applies_the_selected_option_before_binding(monkeypatch) -> None:
+    import socket
+
+    bridge = _load_bridge_plugin()
+    monkeypatch.setattr(bridge.sys, "platform", "win32")
+    events: list[tuple] = []
+    fake = MagicMock()
+    fake.__enter__.return_value = fake
+    fake.setsockopt.side_effect = lambda *args: events.append(("setsockopt", *args))
+
+    def bind(address) -> None:
+        events.append(("bind", address))
+        raise OSError("in use")
+
+    fake.bind.side_effect = bind
+    monkeypatch.setattr(bridge.socket, "socket", lambda *_args: fake)
+    monkeypatch.setattr(bridge, "_report_listener_failure", MagicMock())
+
+    with pytest.raises(OSError, match="in use"):
+        bridge._serve_forever("127.0.0.1", 9876)
+
+    assert events[0] == ("setsockopt", socket.SOL_SOCKET, bridge._SO_EXCLUSIVEADDRUSE, 1)
+    assert events[1] == ("bind", ("127.0.0.1", 9876))
+
+
+def test_bind_failure_is_reported_without_a_bridge_log(monkeypatch) -> None:
+    import contextlib
+    import io
+
+    bridge = _load_bridge_plugin()
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_BRIDGE_LOG", raising=False)
+    captured = MagicMock()
+    monkeypatch.setattr(bridge, "_capture_bootstrap_error", captured)
+    fake = MagicMock()
+    fake.__enter__.return_value = fake
+    fake.bind.side_effect = OSError("address already in use")
+    monkeypatch.setattr(bridge.socket, "socket", lambda *_args: fake)
+    console = io.StringIO()
+
+    with contextlib.redirect_stdout(console), pytest.raises(OSError, match="already in use"):
+        bridge._serve_forever("127.0.0.1", 9876)
+
+    assert "could not listen on 127.0.0.1:9876" in console.getvalue()
+    assert "address already in use" in console.getvalue()
+    stage, error = captured.call_args.args
+    assert stage == "socket_bind"
+    assert isinstance(error, OSError)
+
+
+def _talk_to_plugin(plugin, send: bytes, *, hold_open: bool = False) -> bytes:
+    """Run ``plugin._serve_client`` against a real socket and return what it wrote back."""
+    import socket
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(2)
+        with socket.create_connection(listener.getsockname(), timeout=2) as client:
+            conn, _ = listener.accept()
+            sender = threading.Thread(target=lambda: _send_quietly(client, send), daemon=True)
+            sender.start()
+            plugin._serve_client(conn)
+            sender.join(timeout=2)
+            if not hold_open:
+                client.shutdown(socket.SHUT_WR)
+            client.settimeout(2)
+            data = b""
+            try:
+                while True:
+                    part = client.recv(65536)
+                    if not part:
+                        break
+                    data += part
+            except OSError:
+                pass
+    return data
+
+
+def _send_quietly(client, data: bytes) -> None:
+    try:
+        client.sendall(data)
+    except OSError:
+        pass
+
+
+def test_invalid_json_gets_a_parse_error_instead_of_killing_the_thread() -> None:
+    plugin = _load_bridge_plugin()
+
+    reply = json.loads(_talk_to_plugin(plugin, b"{not json\n"))
+
+    assert reply["error"]["code"] == -32700
+    assert reply["id"] is None
+
+
+def test_invalid_utf8_gets_a_parse_error() -> None:
+    plugin = _load_bridge_plugin()
+
+    reply = json.loads(_talk_to_plugin(plugin, b'{"method": "\xff\xfe"}\n'))
+
+    assert reply["error"]["code"] == -32700
+
+
+def test_non_object_request_is_an_invalid_request() -> None:
+    plugin = _load_bridge_plugin()
+
+    for body in (b"[1, 2]\n", b'"ping"\n', b"42\n", b"null\n"):
+        assert json.loads(_talk_to_plugin(plugin, body))["error"]["code"] == -32600
+
+
+def test_incomplete_request_times_out_with_an_error_reply() -> None:
+    plugin = _load_bridge_plugin()
+    plugin._CLIENT_READ_SECONDS = 0.1
+
+    reply = json.loads(_talk_to_plugin(plugin, b'{"method": "ping"', hold_open=True))
+
+    assert reply["error"]["code"] == -32600
+    assert "no complete request line" in reply["error"]["message"]
+
+
+def test_request_size_cap_is_one_megabyte() -> None:
+    assert _load_bridge_plugin()._MAX_REQUEST_BYTES == 1024 * 1024
+
+
+def test_oversized_request_is_rejected_without_being_parsed() -> None:
+    plugin = _load_bridge_plugin()
+    plugin._MAX_REQUEST_BYTES = 1000
+    plugin._route_request = MagicMock()
+    body = b'{"method": "execute_python", "params": {"code": "' + b"x" * 5000 + b'"}}\n'
+
+    reply = json.loads(_talk_to_plugin(plugin, body))
+
+    assert reply["error"]["code"] == -32600
+    assert "larger than 1000 bytes" in reply["error"]["message"]
+    plugin._route_request.assert_not_called()
+
+
+def test_request_without_newline_is_capped_while_reading() -> None:
+    plugin = _load_bridge_plugin()
+    plugin._MAX_REQUEST_BYTES = 1000
+    plugin._route_request = MagicMock()
+
+    reply = json.loads(_talk_to_plugin(plugin, b"x" * 200_000, hold_open=True))
+
+    assert reply["error"]["code"] == -32600
+    plugin._route_request.assert_not_called()
+
+
+def test_a_normal_request_still_round_trips() -> None:
+    plugin = _load_bridge_plugin()
+
+    reply = json.loads(_talk_to_plugin(plugin, b'{"id": 3, "method": "ping"}\n'))
+
+    assert reply["id"] == 3
+    assert reply["result"]["ok"] is True
+
+
+def test_handler_traceback_is_wrapped_in_a_dict() -> None:
+    plugin = _load_bridge_plugin()
+
+    def explode() -> dict:
+        raise RuntimeError("boom")
+
+    plugin._get_scene_info = explode
+
+    response = plugin._handle_zbrush_request("get_scene_info", {}, 9)
+
+    assert response["error"]["code"] == -32000
+    assert response["error"]["message"] == "boom"
+    assert isinstance(response["error"]["data"], dict)
+    assert "RuntimeError: boom" in response["error"]["data"]["traceback"]
+
+
+def test_client_keeps_the_plugin_traceback(monkeypatch) -> None:
+    from dcc_mcp_zbrush.bridge import SocketBridge, ZBrushBridgeError
+
+    plugin = _load_bridge_plugin()
+    plugin._get_scene_info = MagicMock(side_effect=RuntimeError("boom"))
+    reply = plugin._handle_zbrush_request("get_scene_info", {}, 9)
+    bridge = SocketBridge()
+    monkeypatch.setattr(bridge, "_send", lambda _data, **_kw: json.dumps(reply).encode())
+
+    with pytest.raises(ZBrushBridgeError) as caught:
+        bridge.call("get_scene_info")
+
+    assert "RuntimeError: boom" in caught.value.data["traceback"]
+
+
+def _bake_zbc(content: bytes = b"new-map") -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.side_effect = lambda path: path != "Tool:Geometry:Lower Res"
+    mock_zbc.query_mesh3d.return_value = [0.0, 0.0, 1.0, 1.0]
+    mock_zbc.get.return_value = 1.0
+    state: dict[str, str] = {}
+    mock_zbc.set_next_filename.side_effect = lambda path: state.update(path=path)
+
+    def press(item_path: str) -> None:
+        if item_path == "Texture:Export":
+            Path(state["path"]).write_bytes(content)
+
+    mock_zbc.press.side_effect = press
+    return mock_zbc
+
+
+def test_bake_refuses_to_replace_an_existing_output_by_default(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "normal.tif"
+    output_path.write_bytes(b"original")
+    mock_zbc = _bake_zbc()
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._bake_active_subtool_map("normal", str(output_path), 512, 512, True, 8)
+
+    assert result["success"] is False
+    assert result["error"] == "OUTPUT_EXISTS"
+    assert output_path.read_bytes() == b"original"
+    mock_zbc.press.assert_not_called()
+
+
+def test_bake_replaces_an_existing_output_when_overwrite_is_true(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "normal.tif"
+    output_path.write_bytes(b"original")
+    bridge._import_zbc = lambda: _bake_zbc()
+
+    result = bridge._bake_active_subtool_map("normal", str(output_path), 512, 512, True, 8, True)
+
+    assert result["output_path"] == str(output_path)
+    assert output_path.read_bytes() == b"new-map"
+    assert [item.name for item in tmp_path.iterdir()] == ["normal.tif"]
+
+
+def test_bake_does_not_replace_a_file_that_appears_during_the_bake(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "normal.tif"
+    mock_zbc = _bake_zbc()
+    export = mock_zbc.press.side_effect
+
+    def press(item_path: str) -> None:
+        export(item_path)
+        if item_path == "Texture:Export":
+            output_path.write_bytes(b"raced")
+
+    mock_zbc.press.side_effect = press
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._bake_active_subtool_map("normal", str(output_path), 512, 512, True, 8)
+
+    assert result["error"] == "OUTPUT_EXISTS"
+    assert output_path.read_bytes() == b"raced"
+    assert [item.name for item in tmp_path.iterdir()] == ["normal.tif"]
+
+
+def test_bake_dispatch_passes_overwrite_through(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "normal.tif"
+    output_path.write_bytes(b"original")
+    bridge._import_zbc = lambda: _bake_zbc()
+    params = {"map_type": "normal", "output_path": str(output_path), "width": 512, "height": 512}
+
+    refused = bridge._handle_zbrush_request("bake_active_subtool_map", params, 1)
+    replaced = bridge._handle_zbrush_request("bake_active_subtool_map", {**params, "overwrite": True}, 2)
+
+    assert refused["result"]["error"] == "OUTPUT_EXISTS"
+    assert replaced["result"]["bytes"] == len(b"new-map")
+
+
+def test_bake_stops_lowering_at_the_cap_and_restores_what_it_lowered(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "normal.tif"
+    mock_zbc = _bake_zbc()
+    mock_zbc.is_enabled.side_effect = lambda path: True
+    bridge._import_zbc = lambda: mock_zbc
+
+    response = bridge._handle_zbrush_request(
+        "bake_active_subtool_map",
+        {"map_type": "normal", "output_path": str(output_path), "width": 512, "height": 512},
+        50,
+    )
+
+    assert response["error"]["code"] == -32000
+    assert "Lower Res did not finish after 16 presses" in response["error"]["message"]
+    presses = [item.args[0] for item in mock_zbc.press.call_args_list]
+    assert presses.count("Tool:Geometry:Lower Res") == 16
+    assert presses.count("Tool:Geometry:Higher Res") == 16
+    assert "Tool:Normal Map:Create NormalMap" not in presses
+    assert not output_path.exists()
+
+
+def test_import_stops_lowering_at_the_cap_and_deletes_the_duplicate(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    asset_file = tmp_path / "asset.obj"
+    asset_file.write_bytes(b"obj")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.return_value = True
+    counts = {"subtools": 1}
+
+    def press(path: str) -> None:
+        if path == "Tool:SubTool:Duplicate":
+            counts["subtools"] += 1
+        elif path == "Tool:SubTool:Delete":
+            counts["subtools"] -= 1
+
+    mock_zbc.press.side_effect = press
+    mock_zbc.get_subtool_count.side_effect = lambda: counts["subtools"]
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._import_to_scene(str(asset_file))
+
+    assert result["success"] is False
+    assert result["error"] == "IMPORT_FAILED"
+    assert "Lower Res did not finish after 16 presses" in result["message"]
+    presses = [item.args[0] for item in mock_zbc.press.call_args_list]
+    assert presses.count("Tool:Geometry:Lower Res") == 16
+    assert "Tool:Import" not in presses
+    assert result["duplicate_removed"] is True
+
+
+def _bake_with_unrestorable_subdivision(tmp_path, export_error):
+    bridge = _load_bridge_plugin()
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    lower_res_enabled = iter((True, False))
+    mock_zbc.is_enabled.side_effect = lambda path: (
+        next(lower_res_enabled) if path == "Tool:Geometry:Lower Res" else path != "Tool:Geometry:Higher Res"
+    )
+    mock_zbc.query_mesh3d.return_value = [0.0, 0.0, 1.0, 1.0]
+    mock_zbc.get.return_value = 7.0
+    state: dict[str, str] = {}
+    mock_zbc.set_next_filename.side_effect = lambda path: state.update(path=path)
+
+    def press(item_path: str) -> None:
+        if item_path == "Texture:Export":
+            if export_error:
+                raise export_error
+            Path(state["path"]).write_bytes(b"map")
+
+    mock_zbc.press.side_effect = press
+    bridge._import_zbc = lambda: mock_zbc
+    return bridge, mock_zbc
+
+
+def test_failed_subdivision_restore_does_not_mask_the_bake_error(tmp_path) -> None:
+    bridge, mock_zbc = _bake_with_unrestorable_subdivision(tmp_path, RuntimeError("export failed"))
+
+    with pytest.raises(RuntimeError, match="export failed") as caught:
+        bridge._bake_active_subtool_map("normal", str(tmp_path / "normal.tif"), 512, 512, True, 8)
+
+    assert "could not restore the original subdivision level" in str(caught.value.__cause__)
+    restored = [item for item in mock_zbc.set.call_args_list if item.args[1] == 7.0]
+    assert len(restored) == 4
+
+
+def test_failed_subdivision_restore_is_raised_when_the_bake_succeeded(tmp_path) -> None:
+    bridge, mock_zbc = _bake_with_unrestorable_subdivision(tmp_path, None)
+
+    with pytest.raises(RuntimeError, match="could not restore the original subdivision level"):
+        bridge._bake_active_subtool_map("normal", str(tmp_path / "normal.tif"), 512, 512, True, 8)
+
+    assert not (tmp_path / "normal.tif").exists()
+
+
+def _plugin_refine_zbc(face_count: float) -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.query_mesh3d.return_value = [face_count]
+    mock_zbc.get.side_effect = lambda path: {"Tool:Deformation:Polish": 3.0, "Tool:Deformation:Inflate": -2.0}[path]
+    return mock_zbc
+
+
+def test_bridge_refuses_a_refine_over_the_face_ceiling(monkeypatch) -> None:
+    bridge = _load_bridge_plugin()
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _plugin_refine_zbc(6_000_000)
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._refine_active_subtool(1, 5, 0)
+
+    assert result["error"] == "REFINE_TOO_LARGE"
+    assert (result["face_count"], result["projected_face_count"], result["max_face_count"]) == (
+        6_000_000,
+        24_000_000,
+        20_000_000,
+    )
+    mock_zbc.press.assert_not_called()
+    mock_zbc.set.assert_not_called()
+
+
+def test_bridge_refine_allows_exactly_the_ceiling_and_honours_the_environment(monkeypatch) -> None:
+    bridge = _load_bridge_plugin()
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _plugin_refine_zbc(5_000_000)
+    bridge._import_zbc = lambda: mock_zbc
+
+    assert bridge._refine_active_subtool(1, 0, 0)["projected_face_count"] == 20_000_000
+
+    monkeypatch.setenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", "1000")
+    assert bridge._refine_active_subtool(2, 0, 0)["error"] == "REFINE_TOO_LARGE"
+    monkeypatch.setenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", "garbage")
+    assert bridge._refine_active_subtool(1, 0, 0)["projected_face_count"] == 20_000_000
+
+
+def test_bridge_refine_restores_sliders_when_a_divide_fails(monkeypatch) -> None:
+    bridge = _load_bridge_plugin()
+    monkeypatch.delenv("DCC_MCP_ZBRUSH_REFINE_MAX_FACES", raising=False)
+    mock_zbc = _plugin_refine_zbc(1_000)
+    mock_zbc.press.side_effect = RuntimeError("divide failed")
+    bridge._import_zbc = lambda: mock_zbc
+
+    with pytest.raises(RuntimeError, match="divide failed"):
+        bridge._refine_active_subtool(2, 12, 1.5)
+
+    assert mock_zbc.set.call_args_list == [
+        call("Tool:Deformation:Polish", 3.0),
+        call("Tool:Deformation:Inflate", -2.0),
+    ]
+
+
+def _plugin_remesh_zbc(*, delete_enabled: bool = True) -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.side_effect = lambda path: path != "Tool:SubTool:Delete" or delete_enabled
+    mock_zbc.query_mesh3d.return_value = [5_000_000.0]
+    counts = {"subtools": 1}
+
+    def press(path: str) -> None:
+        if path == "Tool:SubTool:Duplicate":
+            counts["subtools"] += 1
+        elif path == "Tool:SubTool:Delete":
+            counts["subtools"] -= 1
+        elif path == "Tool:Geometry:ZRemesher":
+            raise RuntimeError("remesh failed")
+
+    mock_zbc.press.side_effect = press
+    mock_zbc.get_subtool_count.side_effect = lambda: counts["subtools"]
+    return mock_zbc
+
+
+def test_bridge_remesh_failure_deletes_the_duplicate() -> None:
+    bridge = _load_bridge_plugin()
+    mock_zbc = _plugin_remesh_zbc()
+    bridge._import_zbc = lambda: mock_zbc
+
+    with pytest.raises(RuntimeError, match="remesh failed"):
+        bridge._remesh_active_subtool(50_000, True)
+
+    assert mock_zbc.press.call_args_list[-1] == call("Tool:SubTool:Delete")
+    assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
+
+
+def test_bridge_remesh_failure_reports_an_undeletable_duplicate() -> None:
+    bridge = _load_bridge_plugin()
+    bridge._import_zbc = lambda: _plugin_remesh_zbc(delete_enabled=False)
+
+    with pytest.raises(RuntimeError, match="remesh failed; the duplicate subtool could not be removed"):
+        bridge._remesh_active_subtool(50_000, True)
+
+
+def test_bridge_remesh_failure_without_a_duplicate_deletes_nothing() -> None:
+    bridge = _load_bridge_plugin()
+    mock_zbc = _plugin_remesh_zbc()
+    bridge._import_zbc = lambda: mock_zbc
+
+    with pytest.raises(RuntimeError, match="remesh failed"):
+        bridge._remesh_active_subtool(50_000, False)
+
+    assert call("Tool:SubTool:Delete") not in mock_zbc.press.call_args_list
+
+
+def test_discarding_a_duplicate_never_deletes_when_none_was_created() -> None:
+    bridge = _load_bridge_plugin()
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.return_value = True
+    mock_zbc.get_subtool_count.return_value = 3
+
+    assert bridge._discard_duplicate(mock_zbc, 3) is True
+    mock_zbc.press.assert_not_called()

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from dcc_mcp_zbrush import start_server, stop_server
+from dcc_mcp_zbrush._env import resolve_socket_endpoint
 from dcc_mcp_zbrush.__version__ import __version__
 
 logger = logging.getLogger(__name__)
@@ -60,8 +61,10 @@ def _lifecycle_main(argv: list[str]) -> int:
         default=_asset_dir_from_environment(),
         help="ZBrush Asset Directory (or set ZBRUSH_USER_ASSETS_DIR)",
     )
-    parser.add_argument("--socket-host", default="127.0.0.1")
-    parser.add_argument("--socket-port", type=int, default=9876)
+    parser.add_argument("--socket-host", default=None, help="ZBrush socket plugin host (or DCC_MCP_ZBRUSH_SOCKET_HOST)")
+    parser.add_argument(
+        "--socket-port", type=int, default=None, help="ZBrush socket plugin port (or DCC_MCP_ZBRUSH_SOCKET_PORT)"
+    )
     parser.add_argument(
         "--plugin-archive",
         type=Path,
@@ -69,6 +72,7 @@ def _lifecycle_main(argv: list[str]) -> int:
     )
     parser.add_argument("--sha256", help="Expected SHA-256 for --plugin-archive")
     args = parser.parse_args(argv)
+    socket_host, socket_port = resolve_socket_endpoint(args.socket_host, args.socket_port)
     request = LifecycleRequest(
         operation=args.operation,
         mode=args.mode,
@@ -78,8 +82,8 @@ def _lifecycle_main(argv: list[str]) -> int:
         asset_dir=args.asset_dir,
         yes=args.yes,
         dry_run=args.dry_run,
-        socket_host=args.socket_host,
-        socket_port=args.socket_port,
+        socket_host=socket_host,
+        socket_port=socket_port,
     )
     result = run_lifecycle(
         request,
@@ -166,10 +170,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=None,
         help="embedded when running inside ZBrush; sidecar when using socket plugin",
     )
-    parser.add_argument("--socket-host", default="127.0.0.1", help="ZBrush socket plugin host")
-    parser.add_argument("--socket-port", type=int, default=9876, help="ZBrush socket plugin port")
+    parser.add_argument("--socket-host", default=None, help="ZBrush socket plugin host (default: env, then 127.0.0.1)")
+    parser.add_argument(
+        "--socket-port", type=int, default=None, help="ZBrush socket plugin port (default: env, then 9876)"
+    )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     args = parser.parse_args(arguments)
+    socket_host, socket_port = resolve_socket_endpoint(args.socket_host, args.socket_port)
 
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
@@ -180,8 +187,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         port=args.port,
         gateway_port=args.gateway_port,
         mode=args.mode or "sidecar",
-        socket_host=args.socket_host,
-        socket_port=args.socket_port,
+        socket_host=socket_host,
+        socket_port=socket_port,
     )
 
     print(f"ZBrush MCP server started ({server.mode}): {server.mcp_url}")
