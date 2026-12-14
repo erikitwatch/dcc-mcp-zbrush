@@ -109,11 +109,12 @@ describe("reply scrubbing", () => {
     assert.deepEqual(JSON.parse(out.result.content[0].text), JSON.parse(hint));
   });
 
-  it("scrubs structuredContent and drops it when it still mentions a blocked tool", async () => {
+  it("scrubs structuredContent of a discovery result and drops it when it still mentions a blocked tool", async () => {
     upstream.reply = (req) => textReply(req.id, "{}", { structuredContent: { tools: ["zbrush_scripting__execute_python", "zbrush_scene__list_subtools"] } });
-    assert.deepEqual((await rpc(env, viaCall("zbrush_scene__list_subtools"))).result.structuredContent, { tools: ["zbrush_scene__list_subtools"] });
+    assert.deepEqual((await rpc(env, call("search", { query: "x" }))).result.structuredContent, { tools: ["zbrush_scene__list_subtools"] });
     upstream.reply = (req) => textReply(req.id, "{}", { structuredContent: { note: "run execute_python" } });
     assert.equal((await rpc(env, viaCall("zbrush_scene__list_subtools"))).result.structuredContent, undefined);
+    assert.equal((await rpc(env, call("search", { query: "x" }))).result.structuredContent, undefined);
   });
 });
 
@@ -299,5 +300,132 @@ describe("replies from the PC", () => {
     assert.equal(out.error.code, -32001);
     assert.match(out.error.message, /may still be running/);
     assert.match(out.error.message, /do not retry/);
+  });
+});
+
+describe("result shape", () => {
+  const raw = (result: object) => {
+    upstream.reply = (req) => ({ jsonrpc: "2.0", id: req.id, result });
+  };
+
+  it("keeps only content, structuredContent and isError", async () => {
+    raw({ content: [{ type: "text", text: "hi" }], structuredContent: { a: 1 }, isError: false, _meta: { x: 1 }, error: { code: 1 }, extra: "y" });
+    assert.deepEqual((await rpc(env, viaCall("zbrush_scene__get_scene_info"))).result, { content: [{ type: "text", text: "hi" }], structuredContent: { a: 1 }, isError: false });
+  });
+
+  it("drops a non-boolean isError and a missing content list", async () => {
+    raw({ isError: "yes" });
+    assert.deepEqual((await rpc(env, viaCall("zbrush_scene__get_scene_info"))).result, { content: [] });
+  });
+
+  it("keeps text and image items rebuilt from known fields, and drops resources and unknown types", async () => {
+    raw({
+      content: [
+        { type: "text", text: "a", annotations: { audience: ["user"] }, _meta: { k: 1 } },
+        { type: "image", data: "QUJD", mimeType: "image/png", annotations: { x: 1 } },
+        { type: "resource", resource: { uri: "file:///C:/Windows/win.ini", text: "x" } },
+        { type: "resource_link", uri: "file:///C:/Windows/win.ini" },
+        { type: "audio", data: "QUJD", mimeType: "audio/wav" },
+        { type: "mystery", text: "boo" },
+        "not an object",
+        { type: "image", data: 5, mimeType: "image/png" },
+      ],
+    });
+    assert.deepEqual((await rpc(env, viaCall("zbrush_viewport__capture_turntable", { output_dir: "C:\\ZBrushMCP\\t" }))).result.content, [
+      { type: "text", text: "a" },
+      { type: "image", data: "QUJD", mimeType: "image/png" },
+    ]);
+  });
+
+  it("drops an image whose metadata mentions the scripting tool", async () => {
+    raw({ content: [{ type: "image", data: "QUJD", mimeType: "image/png", name: "execute_python.png" }, { type: "image", data: "QUJD", mimeType: "image/png" }] });
+    assert.equal((await rpc(env, viaCall("zbrush_scene__get_scene_info"))).result.content.length, 1);
+  });
+
+  it("applies the same shape to discovery and direct results", async () => {
+    raw({ content: [{ type: "text", text: "{}" }], _meta: { a: 1 }, resource: "x" });
+    assert.deepEqual(Object.keys((await rpc(env, call("search", { query: "x" }))).result).sort(), ["content"]);
+    assert.deepEqual(Object.keys((await rpc(env, call("zbrush_scene__get_scene_info"))).result).sort(), ["content"]);
+  });
+});
+
+describe("discovery is allowlist-only, call output is not", () => {
+  it("ordinary subtool names survive a list_subtools result", async () => {
+    const subtools = { subtools: [{ name: "Head.0001.L", index: 0 }, { name: "Cube.001.Mesh", index: 1 }, { name: "ZBrush_Head", index: 2 }, { tool: "zbrush_x", skill: "a.b.c" }] };
+    upstream.reply = (req) => textReply(req.id, JSON.stringify(subtools));
+    assert.deepEqual(JSON.parse((await rpc(env, viaCall("zbrush_scene__list_subtools"))).result.content[0].text), subtools);
+  });
+
+  const search = async (payload: unknown) => {
+    upstream.reply = (req) => textReply(req.id, JSON.stringify(payload));
+    return JSON.parse((await rpc(env, call("search", { query: "x" }))).result.content[0].text);
+  };
+
+  it("drops another application's tool and skill from search results", async () => {
+    assert.deepEqual(await search({ hits: [{ name: "maya_scene__create" }, { name: "get_scene_info" }] }), { hits: [{ name: "get_scene_info" }] });
+    assert.deepEqual(await search({ hits: [{ skill_name: "maya-scene" }, { skill_name: "zbrush-scene" }] }), { hits: [{ skill_name: "zbrush-scene" }] });
+  });
+
+  it("drops a map key that is not an allowlisted skill or tool", async () => {
+    assert.deepEqual(await search({ skills: { "maya-scene": { n: 1 }, "zbrush-scene": { n: 2 } } }), { skills: { "zbrush-scene": { n: 2 } } });
+    assert.deepEqual(await search({ tools: { create_sphere: {}, get_scene_info: {} } }), { tools: { get_scene_info: {} } });
+  });
+
+  it("drops unknown names inside discovery results even when they look ordinary", async () => {
+    assert.deepEqual(await search({ hits: [{ name: "Head.0001.L" }, { name: "zbrush_scene__get_scene_info" }] }), { hits: [{ name: "zbrush_scene__get_scene_info" }] });
+  });
+
+  it("applies the same rules to describe and load_skill results", async () => {
+    upstream.reply = (req) => textReply(req.id, JSON.stringify({ tools: [{ name: "maya_scene__create" }, { name: "zbrush_scene__list_subtools" }] }));
+    for (const body of [call("describe", { skill_name: "zbrush-scene" }), call("load_skill", { skill_name: "zbrush-scene" })]) {
+      assert.deepEqual(JSON.parse((await rpc(env, body)).result.content[0].text), { tools: [{ name: "zbrush_scene__list_subtools" }] });
+    }
+  });
+});
+
+describe("tools/list entries", () => {
+  it("keeps only the known fields of each tool", async () => {
+    upstream.reply = (req) => ({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        tools: [{ name: "call", title: "Call", description: "d", inputSchema: { type: "object" }, outputSchema: { type: "object" }, annotations: { readOnlyHint: false }, _meta: { x: 1 }, execution: { a: 1 }, icons: [] }],
+        _meta: { y: 1 },
+        nextCursor: "c1",
+      },
+    });
+    const out = await rpc(env, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    assert.deepEqual(out.result, { tools: [{ name: "call", title: "Call", description: "d", inputSchema: { type: "object" }, outputSchema: { type: "object" }, annotations: { readOnlyHint: false } }], nextCursor: "c1" });
+  });
+
+  it("drops a tool whose serialized entry mentions the scripting tool", async () => {
+    upstream.reply = (req) => ({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        tools: [
+          { name: "call", description: "falls back to execute_python" },
+          { name: "search", inputSchema: { properties: { q: { description: "see zbrush-scripting" } } } },
+          { name: "describe", description: "fine" },
+        ],
+      },
+    });
+    const out = await rpc(env, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    assert.deepEqual(out.result.tools.map((t: any) => t.name), ["describe"]);
+  });
+});
+
+describe("asset_id", () => {
+  const withId = (asset_id: unknown) => viaCall("zbrush_import_to_scene__import_to_scene", { asset_id, variants: [{ local_path: "C:\\ZBrushMCP\\a.obj" }] });
+
+  it("refuses dots, leading dots and over-long ids", async () => {
+    for (const id of [".", "..", ".hidden", "a/b", "a\\b", "a b", "", "a".repeat(129)]) await refused(withId(id), /asset_id/);
+  });
+
+  it("accepts plain ids up to 128 characters", async () => {
+    for (const id of ["a", "-a", "_a", "a.b-c_d", "a".repeat(128)]) {
+      upstream.calls = [];
+      assert.ok((await rpc(env, withId(id))).result, id);
+    }
   });
 });

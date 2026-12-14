@@ -20,8 +20,7 @@ describe("HTTP shell", () => {
       assert.equal(res.status, 200, p);
       const text = await res.text();
       const body = JSON.parse(text);
-      assert.equal(body.ok, true);
-      assert.deepEqual(Object.keys(body).sort(), ["allow_list", "introspectionConfigured", "ip_allowlist", "issuerConfigured", "mcp", "ok", "service"]);
+      assert.deepEqual(body, { ok: true, service: "ZBrush" });
       for (const s of SECRET_VALUES) assert.ok(!text.includes(s), "secret in health output");
     }
   });

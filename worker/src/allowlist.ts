@@ -110,7 +110,8 @@ export const TOOLS: Record<string, ToolSpec> = {
   zbrush_import_to_scene__import_to_scene: {
     skill: "zbrush-import-to-scene",
     args: {
-      asset_id: { t: "str", max: 128, pattern: /^[A-Za-z0-9_.-]{1,128}$/ },
+      // The first character cannot be a dot, so "." and ".." never match.
+      asset_id: { t: "str", max: 128, pattern: /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/ },
       variants: { t: "variants" },
       unit_hint: { t: "enum", values: ["meter", "centimeter", "inch", "unitless"] },
       up_axis: { t: "enum", values: ["y", "z"] },

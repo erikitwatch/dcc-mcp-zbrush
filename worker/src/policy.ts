@@ -310,47 +310,65 @@ function screenCall(out: JsonObject, paths: PathPolicy): Checked<JsonObject> {
 }
 
 // ---- results from the PC ----
+//
+// Three kinds of reply are treated differently:
+//   - tools/list and the discovery tools (search, describe, load_skill): everything that names a tool or skill must be
+//     exactly allowlisted, so other applications' tools and skills disappear;
+//   - call results (a backend tool's own output): ordinary data such as subtool names, left alone apart from the
+//     last-resort text check;
+//   - everything is rebuilt from known fields, so nothing else the PC adds reaches the client.
 
-/** Replies are text the PC wrote, so they are filtered even when the request was allowlisted. */
 const INSTRUCTIONS =
   "ZBrush on a remote PC. Use search (kind=tool) to find a tool_slug, describe for its arguments, load_skill to load a skill by name, and call to run a tool. " +
   "Only the typed ZBrush tools are available (no Python execution) and every file or folder path must be inside the PC's allowed folder.";
 
-const IDENTIFIER_FIELDS = ["tool_slug", "slug", "name", "tool", "tool_name", "skill", "skill_name"];
+const NAME_FIELDS = ["name", "tool", "tool_name", "skill", "skill_name"];
+const SLUG_FIELDS = ["tool_slug", "slug"];
 const DCC_FIELDS = ["dcc", "dcc_type"];
+/** Keys whose value lists or maps tools or skills. */
+const CATALOGUE_KEY = /^(tools?|skills?|capabilit\w*|by_(tool|skill)\w*|tool_map|skill_map)$/i;
 const FORBIDDEN_TEXT = /execute[_-]?python|zbrush[-_]scripting/i;
 const SLUG_SHAPE = /^([a-z0-9_-]+)\.([0-9a-f-]{4,36})\.(.+)$/;
 
-/** True when the string names a tool or skill that is not allowlisted (or is not ZBrush at all). */
-function blockedIdentifier(raw: string): boolean {
+/** Folded names a discovery reply may mention: tools (with and without the skill prefix) and skills. */
+const DISCOVERY_NAMES: ReadonlySet<string> = new Set([
+  ...ALLOWED_FOLDED_NAMES,
+  ...Object.keys(TOOLS).map((t) => foldName(t.split("__")[1] ?? t)),
+  ...(GATEWAY_TOOLS as readonly string[]).map(foldName),
+]);
+
+/** A tool_slug or slug value that is not a well-formed slug for an allowlisted ZBrush tool. */
+function blockedSlug(raw: string): boolean {
   const n = foldName(raw.trim());
-  if (/execute_?python/.test(n)) return true;
   const slug = SLUG_SHAPE.exec(n);
   if (slug) return slug[1] !== "zbrush" || !ALLOWED_FOLDED_NAMES.has(slug[3]);
-  if (n.startsWith("zbrush_")) return !ALLOWED_FOLDED_NAMES.has(n);
-  return false;
+  return !ALLOWED_FOLDED_NAMES.has(n);
 }
 
-function blockedObject(o: JsonObject): boolean {
-  if (IDENTIFIER_FIELDS.some((f) => typeof o[f] === "string" && blockedIdentifier(o[f] as string))) return true;
-  const named = IDENTIFIER_FIELDS.some((f) => typeof o[f] === "string");
-  return named && DCC_FIELDS.some((f) => typeof o[f] === "string" && foldName(o[f] as string) !== "zbrush");
+const blockedName = (raw: string) => !DISCOVERY_NAMES.has(foldName(raw.trim()));
+
+function blockedDiscoveryObject(o: JsonObject): boolean {
+  const named = NAME_FIELDS.some((f) => typeof o[f] === "string") || SLUG_FIELDS.some((f) => typeof o[f] === "string");
+  if (!named) return false;
+  if (NAME_FIELDS.some((f) => typeof o[f] === "string" && blockedName(o[f] as string))) return true;
+  if (SLUG_FIELDS.some((f) => typeof o[f] === "string" && blockedSlug(o[f] as string))) return true;
+  return DCC_FIELDS.some((f) => typeof o[f] === "string" && foldName(o[f] as string) !== "zbrush");
 }
 
-/** Removes every entry that names a tool or skill outside the allowlist, whatever the shape (arrays, maps, strings in lists). */
-export function scrub(value: Json): Json {
+/** Allowlist-only scrub for discovery replies: arrays, maps, nested objects and lists of names. */
+export function scrubDiscovery(value: Json, underCatalogue = false): Json {
   if (Array.isArray(value)) {
     return value
-      .filter((v) => !(typeof v === "string" && blockedIdentifier(v)) && !(isObject(v) && blockedObject(v)))
-      .map(scrub);
+      .filter((v) => (typeof v === "string" ? !underCatalogue || !blockedName(v) : !(isObject(v) && blockedDiscoveryObject(v))))
+      .map((v) => scrubDiscovery(v));
   }
   if (isObject(value)) {
     const out: JsonObject = {};
     for (const [k, v] of Object.entries(value)) {
-      if (blockedIdentifier(k)) continue;
-      if (isObject(v) && blockedObject(v)) continue;
-      if (typeof v === "string" && IDENTIFIER_FIELDS.includes(k) && blockedIdentifier(v)) continue;
-      out[k] = scrub(v);
+      if (underCatalogue && (SLUG_SHAPE.test(foldName(k)) ? blockedSlug(k) : blockedName(k))) continue;
+      if (isObject(v) && blockedDiscoveryObject(v)) continue;
+      if (typeof v === "string" && ((NAME_FIELDS.includes(k) && blockedName(v)) || (SLUG_FIELDS.includes(k) && blockedSlug(v)))) continue;
+      out[k] = scrubDiscovery(v, CATALOGUE_KEY.test(k));
     }
     return out;
   }
@@ -362,26 +380,60 @@ const hasForbiddenText = (text: string) => FORBIDDEN_TEXT.test(text.replace(/zbr
 
 const WITHHELD = "Result withheld: it mentions a tool that is not available through this server.";
 
-function cleanText(text: string): string {
+function cleanText(text: string, discovery: boolean): string {
   let body = text;
-  let parsed: Json | undefined;
-  try {
-    parsed = JSON.parse(text) as Json;
-  } catch {
-    parsed = undefined;
-  }
-  if (parsed !== undefined) {
-    if (isObject(parsed) && blockedObject(parsed)) return WITHHELD;
-    body = JSON.stringify(scrub(parsed), null, 2);
+  if (discovery) {
+    let parsed: Json | undefined;
+    try {
+      parsed = JSON.parse(text) as Json;
+    } catch {
+      parsed = undefined;
+    }
+    if (parsed !== undefined) {
+      if (isObject(parsed) && blockedDiscoveryObject(parsed)) return WITHHELD;
+      body = JSON.stringify(scrubDiscovery(parsed), null, 2);
+    }
   }
   return hasForbiddenText(body) ? WITHHELD : body;
 }
 
-function cleanStructured(value: Json): Json | undefined {
-  if (isObject(value) && blockedObject(value)) return undefined;
-  const scrubbed = scrub(value);
-  return hasForbiddenText(JSON.stringify(scrubbed)) ? undefined : scrubbed;
+function cleanStructured(value: Json, discovery: boolean): Json | undefined {
+  if (discovery && isObject(value) && blockedDiscoveryObject(value)) return undefined;
+  const cleaned = discovery ? scrubDiscovery(value) : value;
+  return hasForbiddenText(JSON.stringify(cleaned)) ? undefined : cleaned;
 }
+
+/** Text and image items only, each rebuilt from its known fields. */
+function cleanContent(content: Json[], discovery: boolean): Json[] {
+  const out: Json[] = [];
+  for (const c of content) {
+    if (!isObject(c)) continue;
+    if (c.type === "text") {
+      out.push({ type: "text", text: typeof c.text === "string" ? cleanText(c.text, discovery) : WITHHELD });
+    } else if (c.type === "image" && typeof c.data === "string" && typeof c.mimeType === "string") {
+      const { data: _data, ...metadata } = c;
+      if (!hasForbiddenText(JSON.stringify(metadata))) out.push({ type: "image", data: c.data, mimeType: c.mimeType });
+    }
+  }
+  return out;
+}
+
+const TOOL_FIELDS = ["name", "description", "inputSchema", "outputSchema", "annotations", "title"] as const;
+
+function cleanToolList(tools: Json): Json[] {
+  if (!Array.isArray(tools)) return [];
+  const out: Json[] = [];
+  for (const t of tools) {
+    if (!isObject(t) || typeof t.name !== "string") continue;
+    if (!(GATEWAY_TOOLS as readonly string[]).includes(t.name) && !isAllowedBackendTool(t.name)) continue;
+    const kept: JsonObject = {};
+    for (const f of TOOL_FIELDS) if (t[f] !== undefined) kept[f] = t[f];
+    if (!hasForbiddenText(JSON.stringify(kept))) out.push(kept);
+  }
+  return out;
+}
+
+const DISCOVERY_TOOLS = new Set(["search", "describe", "load_skill"]);
 
 /** Applies the allowlist to a successful result from the PC for the given request method and tool. */
 export function filterResult(method: string, tool: string | undefined, result: Json): Json {
@@ -391,19 +443,18 @@ export function filterResult(method: string, tool: string | undefined, result: J
     return { ...rest, capabilities: { tools: {} }, instructions: INSTRUCTIONS };
   }
   if (method === "tools/list") {
-    const listed = (t: Json) => isObject(t) && typeof t.name === "string" && ((GATEWAY_TOOLS as readonly string[]).includes(t.name) || isAllowedBackendTool(t.name));
-    return { ...result, tools: Array.isArray(result.tools) ? result.tools.filter(listed) : [] };
+    const out: JsonObject = { tools: cleanToolList(result.tools) };
+    if (typeof result.nextCursor === "string") out.nextCursor = result.nextCursor;
+    return out;
   }
   if (method === "tools/call") {
-    const out: JsonObject = { ...result };
-    if (Array.isArray(result.content)) {
-      out.content = result.content.map((c) => (isObject(c) && c.type === "text" && typeof c.text === "string" ? { ...c, text: cleanText(c.text) } : isObject(c) && c.type === "text" ? { type: "text", text: WITHHELD } : c));
-    }
+    const discovery = tool !== undefined && DISCOVERY_TOOLS.has(tool);
+    const out: JsonObject = { content: Array.isArray(result.content) ? cleanContent(result.content, discovery) : [] };
     if (result.structuredContent !== undefined) {
-      const cleaned = cleanStructured(result.structuredContent);
-      if (cleaned === undefined) delete out.structuredContent;
-      else out.structuredContent = cleaned;
+      const cleaned = cleanStructured(result.structuredContent, discovery);
+      if (cleaned !== undefined) out.structuredContent = cleaned;
     }
+    if (typeof result.isError === "boolean") out.isError = result.isError;
     return out;
   }
   return result;

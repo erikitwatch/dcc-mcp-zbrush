@@ -10,7 +10,7 @@
 // registering tools here, every JSON-RPC message is screened and then proxied (proxy.ts).
 
 import { IdentityUnavailableError, authenticate, type AuthInfo, type DuoSsoEnv } from "./duo-auth";
-import { ipAllowSummary, ipGate, type IpAllowEnv } from "./ip-allow";
+import { ipGate, type IpAllowEnv } from "./ip-allow";
 import { handleMcpPost, type ProxyEnv } from "./proxy";
 
 export interface Env extends DuoSsoEnv, IpAllowEnv, ProxyEnv {
@@ -78,15 +78,7 @@ export default {
     }
 
     if (url.pathname === "/" || url.pathname === "/health" || url.pathname === healthPath) {
-      return json({
-        ok: true,
-        service: NAME,
-        mcp: resource,
-        issuerConfigured: !!issuer,
-        introspectionConfigured: !!(env.DUO_SSO_CLIENT_ID && env.DUO_SSO_CLIENT_SECRET),
-        ip_allowlist: ipAllowSummary(request, env),
-        allow_list: (env.ALLOWED_EMAILS ?? "").split(",").filter((s) => s.trim()).length,
-      });
+      return json({ ok: true, service: NAME });
     }
 
     if (url.pathname !== mcpPath) return new Response("Not Found", { status: 404 });

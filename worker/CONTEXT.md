@@ -19,12 +19,12 @@ An OAuth-protected MCP proxy with a default-deny tool allowlist. It never runs t
 1. IP gate, then Duo OAuth bearer check, then email allow-list. No token gets 401 with `resource_metadata`.
 2. Screens every JSON-RPC message, batches included (a repeated id refuses the batch): allowlisted gateway entry points and tools only, `execute_python`, the dialog tools and any skill load outside the allowlist refused, every argument type-checked, every path argument present and confined to `ALLOWED_PATH_ROOT`.
 3. Rebuilds the request and adds the `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers.
-4. Sends it through the tunnel to `/mcp` only, waits at most `UPSTREAM_TIMEOUT_MS`, and filters every reply: entries naming a tool or skill outside the allowlist are removed, anything still mentioning `execute_python` or the scripting skill is withheld, upstream errors are reduced to a code and a generic message, and replies over `MAX_REPLY_BYTES` are refused.
+4. Sends it through the tunnel to `/mcp` only, waits at most `UPSTREAM_TIMEOUT_MS`, and filters every reply, rebuilt from `content` (text and image items), `structuredContent` and `isError` only: discovery results and tool lists keep only exactly allowlisted tool and skill names, a backend tool's own output is left alone, anything still mentioning `execute_python` or the scripting skill is withheld, upstream errors are reduced to a code and a generic message, and replies over `MAX_REPLY_BYTES` are refused.
 
 ## Writes/serves
 
 - `mcp.wmtech.app/mary/zbrush*` and `mcp.wmtech.app/.well-known/oauth-protected-resource/mary/zbrush*`, set in `wrangler.jsonc`.
-- `/mary/zbrush/health`, open, same fields as ninja-mcp's; it does not show the path root, upstream state, limits or tool counts.
+- `/mary/zbrush/health`, open, answers only `{ok, service}`: no configuration state, path root, limits or counts.
 - The PC side is set up by [`../docs/mary-pc-setup.md`](../docs/mary-pc-setup.md).
 
 ## Check

@@ -240,10 +240,12 @@ describe("discovery results", () => {
     assert.ok(!out.result.content[0].text.includes("execute_python"));
   });
 
-  it("a tool's own output is scrubbed too, and ordinary names are kept", async () => {
-    upstream.reply = (req) => ok(req.id, JSON.stringify({ subtools: [{ name: "Cube", index: 0 }, { name: "execute_python" }], next: "zbrush_scene__get_scene_info" }));
-    const out = await rpc(env, viaCall("zbrush_scene__list_subtools"));
-    assert.deepEqual(JSON.parse(out.result.content[0].text), { subtools: [{ name: "Cube", index: 0 }], next: "zbrush_scene__get_scene_info" });
+  it("a tool's own output keeps ordinary names and is withheld when it mentions the scripting tool", async () => {
+    const subtools = { subtools: [{ name: "Head.0001.L" }, { name: "Cube.001.Mesh" }, { name: "ZBrush_Head" }] };
+    upstream.reply = (req) => ok(req.id, JSON.stringify(subtools));
+    assert.deepEqual(JSON.parse((await rpc(env, viaCall("zbrush_scene__list_subtools"))).result.content[0].text), subtools);
+    upstream.reply = (req) => ok(req.id, JSON.stringify({ subtools: [{ name: "execute_python" }] }));
+    assert.match((await rpc(env, viaCall("zbrush_scene__list_subtools"))).result.content[0].text, /Result withheld/);
   });
 });
 
