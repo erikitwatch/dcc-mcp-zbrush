@@ -1,0 +1,40 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mary-zbrush-mcp",
+  "account_id": "96babd37b2ba5b94d1db0cf34def7f43",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-09-01",
+  "observability": { "enabled": true },
+  // Reached only through the routes below; no *.workers.dev URL.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "mcp.wmtech.app/mary/zbrush*", "zone_name": "wmtech.app" },
+    { "pattern": "mcp.wmtech.app/.well-known/oauth-protected-resource/mary/zbrush*", "zone_name": "wmtech.app" }
+  ],
+  // Plaintext vars set in the Cloudflare dashboard survive a deploy from this file.
+  "keep_vars": true,
+  // Non-secret config. This file is the source of truth: change → commit → deploy.
+  "vars": {
+    // Comma-separated emails allowed to use this server. Empty = nobody (fail closed).
+    "ALLOWED_EMAILS": "erik@thesolutiontailor.com, erik@watchmanit.com",
+    // Source IPs allowed to call the MCP endpoint and the OAuth discovery documents. <MCP_PATH>/health is always reachable.
+    // Default = Anthropic's published outbound range (https://platform.claude.com/docs/en/api/ip-addresses).
+    "ALLOWED_CIDRS": "160.79.104.0/21",
+    // MCP endpoint path on mcp.wmtech.app. Must match the routes above and the Duo app's resource URI.
+    "MCP_PATH": "/mary/zbrush",
+    // Cloudflare Tunnel origin of the dcc-mcp gateway on the PC (behind Cloudflare Access).
+    "UPSTREAM_ORIGIN": "https://mary-zbrush.wmtech.app",
+    // Every path argument of an allowlisted tool must resolve inside this folder on the PC.
+    "ALLOWED_PATH_ROOT": "C:\\ZBrushMCP\\",
+    // Longest wait for the PC, in milliseconds. Cloudflare cuts a proxied origin response at about 100 s (error 524),
+    // so keep this below that; start longer operations with meta.dcc.async=true and poll jobs_get_status.
+    "UPSTREAM_TIMEOUT_MS": "95000",
+    // Largest request body accepted from the client, in bytes.
+    "MAX_BODY_BYTES": "262144"
+  }
+  // Secrets (set with `npx wrangler secret put <NAME> --name mary-zbrush-mcp` or in the dashboard, never here):
+  //   DUO_SSO_ISSUER                                 OIDC issuer of the Duo SSO application for this server
+  //   DUO_SSO_CLIENT_ID / DUO_SSO_CLIENT_SECRET      optional: that app's confidential client (enables token introspection)
+  //   CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET  Cloudflare Access service token for mary-zbrush.wmtech.app
+}

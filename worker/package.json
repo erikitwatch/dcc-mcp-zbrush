@@ -1,0 +1,21 @@
+{
+  "name": "mary-zbrush-mcp",
+  "version": "1.0.0",
+  "description": "Remote MCP server for one person's ZBrush dcc-mcp sidecar: Duo SSO, tool allowlist, path confinement, Cloudflare Tunnel upstream",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
+    "test": "tsx --test test/*.test.ts",
+    "tail": "wrangler tail"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261004.1",
+    "@types/node": "^22.20.0",
+    "tsx": "^4.23.0",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.147.0"
+  }
+}
