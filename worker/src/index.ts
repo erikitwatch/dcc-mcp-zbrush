@@ -11,9 +11,7 @@
 
 import { IdentityUnavailableError, authenticate, type AuthInfo, type DuoSsoEnv } from "./duo-auth";
 import { ipAllowSummary, ipGate, type IpAllowEnv } from "./ip-allow";
-import { GATEWAY_TOOLS, LOADABLE_SKILLS, TOOLS } from "./allowlist";
-import { pathPolicy } from "./paths";
-import { handleMcpPost, maxBodyBytes, timeoutMs, upstreamConfigured, type ProxyEnv } from "./proxy";
+import { handleMcpPost, type ProxyEnv } from "./proxy";
 
 export interface Env extends DuoSsoEnv, IpAllowEnv, ProxyEnv {
   /** Comma-separated emails allowed to use the server. Empty = nobody (fail closed). */
@@ -80,7 +78,6 @@ export default {
     }
 
     if (url.pathname === "/" || url.pathname === "/health" || url.pathname === healthPath) {
-      const policy = pathPolicy(env.ALLOWED_PATH_ROOT);
       return json({
         ok: true,
         service: NAME,
@@ -88,14 +85,7 @@ export default {
         issuerConfigured: !!issuer,
         introspectionConfigured: !!(env.DUO_SSO_CLIENT_ID && env.DUO_SSO_CLIENT_SECRET),
         ip_allowlist: ipAllowSummary(request, env),
-        upstream_configured: upstreamConfigured(env),
-        path_root: policy.root ? policy.rootText : null,
-        upstream_timeout_ms: timeoutMs(env),
-        max_body_bytes: maxBodyBytes(env),
         allow_list: (env.ALLOWED_EMAILS ?? "").split(",").filter((s) => s.trim()).length,
-        tools: Object.keys(TOOLS).length,
-        gateway_tools: GATEWAY_TOOLS.length,
-        loadable_skills: LOADABLE_SKILLS.size,
       });
     }
 

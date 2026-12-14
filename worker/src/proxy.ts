@@ -12,6 +12,7 @@ export interface ProxyEnv {
   ALLOWED_PATH_ROOT?: string;
   UPSTREAM_TIMEOUT_MS?: string;
   MAX_BODY_BYTES?: string;
+  MAX_REPLY_BYTES?: string;
   CF_ACCESS_CLIENT_ID?: string;
   CF_ACCESS_CLIENT_SECRET?: string;
 }
@@ -20,16 +21,21 @@ export const ERR_UPSTREAM = -32000;
 export const ERR_UPSTREAM_TIMEOUT = -32001;
 
 const DEFAULT_TIMEOUT_MS = 95_000;
+/** Cloudflare cuts a proxied response at about 100 s, so a longer wait could never be answered. */
+const MAX_TIMEOUT_MS = 99_000;
 const DEFAULT_MAX_BODY = 262_144;
+const DEFAULT_MAX_REPLY = 4_194_304;
 const SESSION_ID = /^[\x21-\x7e]{1,128}$/;
 
 function boundedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
   const n = Number((raw ?? "").trim());
-  return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+  if (!Number.isInteger(n) || n < min) return fallback;
+  return Math.min(n, max);
 }
 
-export const timeoutMs = (env: ProxyEnv) => boundedInt(env.UPSTREAM_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, 1_000, 300_000);
+export const timeoutMs = (env: ProxyEnv) => boundedInt(env.UPSTREAM_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, 1_000, MAX_TIMEOUT_MS);
 export const maxBodyBytes = (env: ProxyEnv) => boundedInt(env.MAX_BODY_BYTES, DEFAULT_MAX_BODY, 1_024, 4_194_304);
+export const maxReplyBytes = (env: ProxyEnv) => boundedInt(env.MAX_REPLY_BYTES, DEFAULT_MAX_REPLY, 1_024, 33_554_432);
 
 export function upstreamUrl(env: ProxyEnv): string | undefined {
   try {
@@ -41,20 +47,21 @@ export function upstreamUrl(env: ProxyEnv): string | undefined {
   }
 }
 
-export const upstreamConfigured = (env: ProxyEnv) => !!upstreamUrl(env) && !!env.CF_ACCESS_CLIENT_ID && !!env.CF_ACCESS_CLIENT_SECRET;
-
 const json = (data: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json", ...headers } });
 
 const TIMEOUT_MESSAGE =
   "The PC did not answer in time. The operation may still be running in ZBrush: do not retry it blindly. " +
   "Check the scene with get_scene_info, or start long operations with meta.dcc.async=true and poll jobs_get_status.";
+const UNREACHABLE_MESSAGE = "The ZBrush PC could not be reached.";
+const BAD_REPLY_MESSAGE = "The ZBrush PC sent a reply that could not be used.";
+const PC_ERROR_MESSAGE = "The ZBrush PC reported an error.";
 
-async function readLimited(request: Request, max: number): Promise<string | "too-large"> {
-  const declared = Number(request.headers.get("Content-Length") ?? "0");
-  if (Number.isFinite(declared) && declared > max) return "too-large";
-  if (!request.body) return "";
-  const reader = request.body.getReader();
+async function readLimited(body: ReadableStream<Uint8Array> | null, declared: string | null, max: number): Promise<string | "too-large"> {
+  const length = Number(declared ?? "0");
+  if (Number.isFinite(length) && length > max) return "too-large";
+  if (!body) return "";
+  const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   for (;;) {
@@ -89,6 +96,22 @@ function sessionHeaders(request: Request): Record<string, string> {
   return sid && SESSION_ID.test(sid) ? { "Mcp-Session-Id": sid } : {};
 }
 
+/** True when two messages of a batch carry the same id (an id of 1 and of "1" are different). */
+function hasDuplicateIds(items: unknown[]): boolean {
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const id = (item as JsonObject).id;
+    if (typeof id !== "string" && typeof id !== "number") continue;
+    const key = JSON.stringify(id);
+    if (seen.has(key)) return true;
+    seen.add(key);
+  }
+  return false;
+}
+
+const isTimeout = (e: unknown) => e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
+
 /** Handles one POST to the MCP endpoint for a signed-in, allow-listed user. */
 export async function handleMcpPost(request: Request, env: ProxyEnv): Promise<Response> {
   const url = upstreamUrl(env);
@@ -97,7 +120,7 @@ export async function handleMcpPost(request: Request, env: ProxyEnv): Promise<Re
     return json(rpcError(null, ERR_UPSTREAM, "The ZBrush PC is not connected to this server yet."), 503);
   }
 
-  const text = await readLimited(request, maxBodyBytes(env));
+  const text = await readLimited(request.body, request.headers.get("Content-Length"), maxBodyBytes(env));
   if (text === "too-large") return json(rpcError(null, ERR_INVALID_REQUEST, "Request body is too large"), 413);
   let body: unknown;
   try {
@@ -109,6 +132,7 @@ export async function handleMcpPost(request: Request, env: ProxyEnv): Promise<Re
   const isBatch = Array.isArray(body);
   const items: unknown[] = isBatch ? (body as unknown[]) : [body];
   if (items.length === 0 || items.length > 50) return json(rpcError(null, ERR_INVALID_REQUEST, "Invalid request"), 400);
+  if (isBatch && hasDuplicateIds(items)) return json(rpcError(null, ERR_INVALID_REQUEST, "Request ids in a batch must be unique"), 400);
 
   const paths = pathPolicy(env.ALLOWED_PATH_ROOT);
   const local: JsonObject[] = [];
@@ -131,10 +155,12 @@ export async function handleMcpPost(request: Request, env: ProxyEnv): Promise<Re
   const upstreamError = (code: number, message: string, status: number): Response => {
     const errors = [...pending.values()].map((p) => rpcError(p.id, code, message));
     const all = [...local, ...errors];
-    return json(isBatch ? all : all[0] ?? rpcError(null, code, message), status);
+    return json(isBatch ? all : (all[0] ?? rpcError(null, code, message)), status);
   };
+  const timedOut = () => upstreamError(ERR_UPSTREAM_TIMEOUT, TIMEOUT_MESSAGE, 200);
 
   let res: Response;
+  let replyText: string | "too-large";
   try {
     res = await fetch(url, {
       method: "POST",
@@ -149,37 +175,59 @@ export async function handleMcpPost(request: Request, env: ProxyEnv): Promise<Re
       },
       body: JSON.stringify(isBatch ? forwarded : forwarded[0]),
     });
+    if (res.status === 202 && local.length === 0) {
+      await res.body?.cancel();
+      return new Response(null, { status: 202 });
+    }
+    if (res.status === 524 || res.status === 504) {
+      await res.body?.cancel();
+      return timedOut();
+    }
+    const contentType = res.headers.get("Content-Type") ?? "";
+    if ((res.status >= 300 && res.status !== 400) || !contentType.includes("application/json")) {
+      console.warn(`upstream answered ${res.status}`);
+      await res.body?.cancel();
+      return upstreamError(ERR_UPSTREAM, UNREACHABLE_MESSAGE, 502);
+    }
+    replyText = await readLimited(res.body, res.headers.get("Content-Length"), maxReplyBytes(env));
   } catch (e) {
-    const timedOut = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
-    console.warn(timedOut ? "upstream timed out" : "upstream request failed");
-    return timedOut ? upstreamError(ERR_UPSTREAM_TIMEOUT, TIMEOUT_MESSAGE, 200) : upstreamError(ERR_UPSTREAM, "The ZBrush PC could not be reached.", 502);
+    console.warn(isTimeout(e) ? "upstream timed out" : "upstream request failed");
+    return isTimeout(e) ? timedOut() : upstreamError(ERR_UPSTREAM, UNREACHABLE_MESSAGE, 502);
   }
-
-  if (res.status === 202 && local.length === 0) return new Response(null, { status: 202 });
-  if (res.status === 524 || res.status === 504) return upstreamError(ERR_UPSTREAM_TIMEOUT, TIMEOUT_MESSAGE, 200);
-  const contentType = res.headers.get("Content-Type") ?? "";
-  if ((res.status >= 300 && res.status !== 400) || !contentType.includes("application/json")) {
-    console.warn(`upstream answered ${res.status}`);
-    await res.body?.cancel();
-    return upstreamError(ERR_UPSTREAM, "The ZBrush PC could not be reached.", 502);
+  if (replyText === "too-large") {
+    console.warn("upstream reply over the size cap");
+    return upstreamError(ERR_UPSTREAM, BAD_REPLY_MESSAGE, 502);
   }
 
   let reply: Json;
   try {
-    reply = (await res.json()) as Json;
+    reply = JSON.parse(replyText) as Json;
   } catch {
-    return upstreamError(ERR_UPSTREAM, "The ZBrush PC sent a reply that could not be read.", 502);
+    return upstreamError(ERR_UPSTREAM, BAD_REPLY_MESSAGE, 502);
   }
 
-  const screen = (r: Json): Json => {
-    if (typeof r !== "object" || r === null || Array.isArray(r)) return rpcError(null, ERR_UPSTREAM, "Unexpected reply from the ZBrush PC.");
-    const p = r.id !== undefined ? pending.get(JSON.stringify(r.id)) : undefined;
-    if (!p || r.result === undefined) return p ? { jsonrpc: "2.0", id: r.id as RpcId, ...(r.error ? { error: r.error } : {}) } : rpcError(null, ERR_UPSTREAM, "Unexpected reply from the ZBrush PC.");
-    return { jsonrpc: "2.0", id: r.id as RpcId, result: filterResult(p.method, p.tool, r.result) };
-  };
+  const answered = new Set<string>();
+  const replies: Json[] = [];
+  for (const r of Array.isArray(reply) ? reply : [reply]) {
+    if (typeof r !== "object" || r === null || Array.isArray(r) || r.id === undefined) continue;
+    const key = JSON.stringify(r.id);
+    const p = pending.get(key);
+    if (!p || answered.has(key)) continue;
+    answered.add(key);
+    if (r.result !== undefined && r.result !== null) {
+      replies.push({ jsonrpc: "2.0", id: p.id, result: filterResult(p.method, p.tool, r.result) });
+    } else if (typeof r.error === "object" && r.error !== null && !Array.isArray(r.error)) {
+      const code = r.error.code;
+      replies.push(rpcError(p.id, typeof code === "number" && Number.isInteger(code) ? code : ERR_UPSTREAM, PC_ERROR_MESSAGE));
+    } else {
+      replies.push(rpcError(p.id, ERR_UPSTREAM, BAD_REPLY_MESSAGE));
+    }
+  }
+  for (const [key, p] of pending) {
+    if (!answered.has(key)) replies.push(rpcError(p.id, ERR_UPSTREAM, BAD_REPLY_MESSAGE));
+  }
 
-  const replies = (Array.isArray(reply) ? reply : [reply]).map(screen);
-  const out: Json = isBatch ? [...local, ...replies] : replies[0];
+  const out: Json = isBatch ? [...local, ...replies] : (replies[0] ?? rpcError(null, ERR_UPSTREAM, BAD_REPLY_MESSAGE));
   const headers: Record<string, string> = {};
   const sid = res.headers.get("Mcp-Session-Id");
   if (sid && SESSION_ID.test(sid)) headers["Mcp-Session-Id"] = sid;

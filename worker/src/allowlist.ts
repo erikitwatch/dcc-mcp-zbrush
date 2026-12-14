@@ -5,6 +5,8 @@
 // (see src/dcc_mcp_zbrush/skills/*/tools.yaml). The gateway at the upstream origin publishes four entry points
 // (search, describe, load_skill, call); backend tools are invoked through `call` with the slug
 // "zbrush.<instance id>.<backend tool>".
+//
+// zbrush-dialog is not offered: its backend is macOS-only and its tools carry force and destructive-confirm flags.
 
 export type PathKind = "file" | "dir";
 
@@ -14,80 +16,112 @@ export interface PathArg {
   kind: PathKind;
   /** File extensions the path must end in (lower case, with dot). */
   extensions?: string[];
-  required: boolean;
 }
+
+/** The type an argument must have. Paths are strings checked separately by the path rules. */
+export type ArgSpec =
+  | { t: "int"; min: number; max: number }
+  | { t: "num"; min: number; max: number }
+  | { t: "bool" }
+  | { t: "enum"; values: readonly string[] }
+  | { t: "str"; max: number; pattern?: RegExp }
+  | { t: "path" }
+  | { t: "numList"; minItems: number; maxItems: number; min: number; max: number }
+  | { t: "variants" };
 
 export interface ToolSpec {
   skill: string;
-  /** Every argument the tool declares. Anything else is refused. */
-  args: string[];
+  /** Every argument the tool declares, with its type. Anything else is refused. */
+  args: Record<string, ArgSpec>;
+  /** Path arguments. Each is required: leaving one out would send ZBrush to its default location. */
   paths: PathArg[];
   /** Arguments that are a bare file-name prefix: no separators, no dots-only segments. */
   prefixes?: string[];
-  /** Keys allowed inside each element of the `variants` array. */
-  variantKeys?: string[];
-  /** Arguments that must be a UUID (core job ids). */
-  uuids?: string[];
+  /** Keys allowed inside each element of the `variants` array, with their types. */
+  variantKeys?: Record<string, ArgSpec>;
 }
 
-const noArgs: ToolSpec["args"] = [];
+const bool: ArgSpec = { t: "bool" };
+const path: ArgSpec = { t: "path" };
+const noArgs: ToolSpec["args"] = {};
 
 export const TOOLS: Record<string, ToolSpec> = {
   // dcc-mcp-core's built-in, read-only job poller: reports on a job started with meta.dcc.async=true.
-  jobs_get_status: { skill: "dcc-mcp-core", args: ["job_id", "include_result", "include_logs"], paths: [], uuids: ["job_id"] },
+  jobs_get_status: {
+    skill: "dcc-mcp-core",
+    args: { job_id: { t: "str", max: 36, pattern: /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/ }, include_result: bool, include_logs: bool },
+    paths: [],
+  },
   zbrush_scripting__get_session_info: { skill: "zbrush-scripting", args: noArgs, paths: [] },
   zbrush_scene__get_scene_info: { skill: "zbrush-scene", args: noArgs, paths: [] },
   zbrush_scene__list_subtools: { skill: "zbrush-scene", args: noArgs, paths: [] },
-  zbrush_subtool__select_subtool: { skill: "zbrush-subtool", args: ["index"], paths: [] },
-  zbrush_subtool__get_subtool_status: { skill: "zbrush-subtool", args: ["index"], paths: [] },
+  zbrush_subtool__select_subtool: { skill: "zbrush-subtool", args: { index: { t: "int", min: 0, max: 100000 } }, paths: [] },
+  zbrush_subtool__get_subtool_status: { skill: "zbrush-subtool", args: { index: { t: "int", min: 0, max: 100000 } }, paths: [] },
   zbrush_subtool__inspect_active_mesh: { skill: "zbrush-subtool", args: noArgs, paths: [] },
-  zbrush_subtool__remesh_active_subtool: { skill: "zbrush-subtool", args: ["target_face_count", "duplicate"], paths: [] },
-  zbrush_subtool__refine_active_subtool: { skill: "zbrush-subtool", args: ["subdivision_levels", "polish", "inflate"], paths: [] },
+  zbrush_subtool__remesh_active_subtool: {
+    skill: "zbrush-subtool",
+    args: { target_face_count: { t: "int", min: 100, max: 10_000_000 }, duplicate: bool },
+    paths: [],
+  },
+  zbrush_subtool__refine_active_subtool: {
+    skill: "zbrush-subtool",
+    args: { subdivision_levels: { t: "int", min: 1, max: 4 }, polish: { t: "num", min: -100, max: 100 }, inflate: { t: "num", min: -100, max: 100 } },
+    paths: [],
+  },
   zbrush_subtool__bake_active_subtool_map: {
     skill: "zbrush-subtool",
-    args: ["map_type", "output_path", "width", "height", "smooth", "border"],
-    paths: [{ name: "output_path", kind: "file", extensions: [".tif", ".tiff"], required: true }],
+    args: {
+      map_type: { t: "enum", values: ["normal", "displacement"] },
+      output_path: path,
+      width: { t: "int", min: 64, max: 16384 },
+      height: { t: "int", min: 64, max: 16384 },
+      smooth: bool,
+      border: { t: "int", min: 0, max: 16 },
+    },
+    paths: [{ name: "output_path", kind: "file", extensions: [".tif", ".tiff"] }],
   },
   zbrush_brush__create_wrinkle_brush: {
     skill: "zbrush-brush",
-    args: ["output_path"],
-    paths: [{ name: "output_path", kind: "file", extensions: [".zbp"], required: true }],
+    args: { output_path: path },
+    paths: [{ name: "output_path", kind: "file", extensions: [".zbp"] }],
   },
   zbrush_brush__load_wrinkle_brush: {
     skill: "zbrush-brush",
-    args: ["brush_path"],
-    paths: [{ name: "brush_path", kind: "file", extensions: [".zbp"], required: true }],
+    args: { brush_path: path },
+    paths: [{ name: "brush_path", kind: "file", extensions: [".zbp"] }],
   },
   zbrush_viewport__capture_turntable: {
     skill: "zbrush-viewport",
-    args: ["output_dir", "angles", "prefix", "bpr_render", "polyframe"],
-    paths: [{ name: "output_dir", kind: "dir", required: true }],
+    args: {
+      output_dir: path,
+      angles: { t: "numList", minItems: 1, maxItems: 72, min: -360, max: 360 },
+      prefix: { t: "str", max: 64 },
+      bpr_render: bool,
+      polyframe: bool,
+    },
+    paths: [{ name: "output_dir", kind: "dir" }],
     prefixes: ["prefix"],
   },
   zbrush_interchange__export_active_subtool_obj: {
     skill: "zbrush-interchange",
-    args: ["output_path"],
-    paths: [{ name: "output_path", kind: "file", extensions: [".obj"], required: true }],
+    args: { output_path: path },
+    paths: [{ name: "output_path", kind: "file", extensions: [".obj"] }],
   },
   zbrush_import_to_scene__import_to_scene: {
     skill: "zbrush-import-to-scene",
-    args: ["asset_id", "variants", "unit_hint", "up_axis", "material_mode"],
-    paths: [{ name: "variants[].local_path", kind: "file", extensions: [".obj"], required: true }],
-    variantKeys: ["local_path", "format", "preferred"],
-  },
-  zbrush_dialog__get_active_dialog: {
-    skill: "zbrush-dialog",
-    args: ["force_capture", "process_id", "output_dir", "probe_timeout_secs"],
-    paths: [{ name: "output_dir", kind: "dir", required: false }],
-  },
-  zbrush_dialog__click_dialog_button: {
-    skill: "zbrush-dialog",
-    args: ["button_name", "match", "force", "allow_destructive", "process_id", "output_dir", "probe_timeout_secs"],
-    paths: [{ name: "output_dir", kind: "dir", required: false }],
+    args: {
+      asset_id: { t: "str", max: 128, pattern: /^[A-Za-z0-9_.-]{1,128}$/ },
+      variants: { t: "variants" },
+      unit_hint: { t: "enum", values: ["meter", "centimeter", "inch", "unitless"] },
+      up_axis: { t: "enum", values: ["y", "z"] },
+      material_mode: { t: "enum", values: ["as_authored", "default_gray", "skip"] },
+    },
+    paths: [{ name: "variants[].local_path", kind: "file", extensions: [".obj"] }],
+    variantKeys: { local_path: path, format: { t: "enum", values: ["obj"] }, preferred: bool },
   },
 };
 
-/** Skills a client may load. zbrush-scripting (execute_python) is deliberately absent. */
+/** Skills a client may load. zbrush-scripting (execute_python) and zbrush-dialog are deliberately absent. */
 export const LOADABLE_SKILLS: ReadonlySet<string> = new Set([
   "zbrush-scene",
   "zbrush-subtool",
@@ -95,7 +129,6 @@ export const LOADABLE_SKILLS: ReadonlySet<string> = new Set([
   "zbrush-viewport",
   "zbrush-interchange",
   "zbrush-import-to-scene",
-  "zbrush-dialog",
 ]);
 
 /** The gateway's own entry points a client may use, in the order tools/list shows them. */
@@ -121,3 +154,12 @@ export function backendToolOfSlug(slug: unknown): string | undefined {
 }
 
 export const isAllowedBackendTool = (name: string): boolean => Object.prototype.hasOwnProperty.call(TOOLS, name);
+
+/** Case-folded with "-" and "_" treated as the same character, for comparing names found in replies. */
+export const foldName = (s: string): string => s.toLowerCase().replace(/-/g, "_");
+
+/** Folded names of every tool and skill a reply may mention. */
+export const ALLOWED_FOLDED_NAMES: ReadonlySet<string> = new Set([
+  ...Object.keys(TOOLS).map(foldName),
+  ...[...LOADABLE_SKILLS].map(foldName),
+]);

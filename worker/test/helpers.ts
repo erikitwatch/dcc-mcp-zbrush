@@ -90,8 +90,11 @@ export const upstream = {
   calls: [] as UpstreamCall[],
   /** Builds the reply for one JSON-RPC request the gateway received. */
   reply: (req: any): any => defaultReply(req),
-  behaviour: "ok" as "ok" | "hang" | "down" | "redirect" | "html",
+  behaviour: "ok" as "ok" | "hang" | "down" | "redirect" | "html" | "stall-body",
+  /** Replaces the whole HTTP reply for a request body when it returns a Response. */
+  raw: undefined as undefined | ((body: any) => Response | undefined),
   reset() {
+    this.raw = undefined;
     this.calls = [];
     this.reply = (req) => defaultReply(req);
     this.behaviour = "ok";
@@ -144,6 +147,20 @@ export async function installFakes(): Promise<void> {
       if (upstream.behaviour === "down") throw new TypeError("fetch failed (simulated)");
       if (upstream.behaviour === "redirect") return new Response(null, { status: 302, headers: { Location: "https://login.example.test/" } });
       if (upstream.behaviour === "html") return new Response("<html>nope</html>", { status: 200, headers: { "Content-Type": "text/html" } });
+      if (upstream.behaviour === "stall-body") {
+        const keepAlive = setInterval(() => {}, 50);
+        const stream = new ReadableStream({
+          start(controller) {
+            init?.signal?.addEventListener("abort", () => {
+              clearInterval(keepAlive);
+              controller.error(init.signal!.reason);
+            });
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      const custom = upstream.raw?.(body);
+      if (custom) return custom;
       const items = Array.isArray(body) ? body : [body];
       const replies = items.filter((m) => m.id !== undefined).map((m) => upstream.reply(m));
       if (replies.length === 0) return new Response(null, { status: 202 });

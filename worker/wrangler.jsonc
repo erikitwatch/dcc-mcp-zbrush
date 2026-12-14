@@ -28,10 +28,12 @@
     // Every path argument of an allowlisted tool must resolve inside this folder on the PC.
     "ALLOWED_PATH_ROOT": "C:\\ZBrushMCP\\",
     // Longest wait for the PC, in milliseconds. Cloudflare cuts a proxied origin response at about 100 s (error 524),
-    // so keep this below that; start longer operations with meta.dcc.async=true and poll jobs_get_status.
+    // so values above 99000 are capped to 99000; start longer operations with meta.dcc.async=true and poll jobs_get_status.
     "UPSTREAM_TIMEOUT_MS": "95000",
     // Largest request body accepted from the client, in bytes.
-    "MAX_BODY_BYTES": "262144"
+    "MAX_BODY_BYTES": "262144",
+    // Largest reply accepted from the PC, in bytes. A bigger one is replaced by a generic error.
+    "MAX_REPLY_BYTES": "4194304"
   }
   // Secrets (set with `npx wrangler secret put <NAME> --name mary-zbrush-mcp` or in the dashboard, never here):
   //   DUO_SSO_ISSUER                                 OIDC issuer of the Duo SSO application for this server

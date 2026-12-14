@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { before, beforeEach, describe, it } from "node:test";
 import { LOADABLE_SKILLS, TOOLS } from "../src/allowlist";
+import { timeoutMs } from "../src/proxy";
 import { ACCESS_ID, ACCESS_SECRET, SECRET_VALUES, UPSTREAM, call, installFakes, makeEnv, mcpPost, quiet, resetAll, rpc, signToken, slug, upstream } from "./helpers";
 
 before(async () => {
@@ -131,7 +132,6 @@ describe("allowed calls", () => {
       zbrush_import_to_scene__import_to_scene: { asset_id: "a", variants: [{ local_path: "C:\\ZBrushMCP\\a.obj", format: "obj" }] },
       zbrush_subtool__select_subtool: { index: 1 },
       jobs_get_status: { job_id: "0b6c3a6e-6c1f-4d57-9a43-2f1e0c9d8b7a" },
-      zbrush_dialog__click_dialog_button: { button_name: "OK" },
     };
     for (const tool of Object.keys(TOOLS)) {
       upstream.calls = [];
@@ -240,10 +240,10 @@ describe("discovery results", () => {
     assert.ok(!out.result.content[0].text.includes("execute_python"));
   });
 
-  it("a tool's own output is passed through unchanged", async () => {
-    upstream.reply = (req) => ok(req.id, hits);
+  it("a tool's own output is scrubbed too, and ordinary names are kept", async () => {
+    upstream.reply = (req) => ok(req.id, JSON.stringify({ subtools: [{ name: "Cube", index: 0 }, { name: "execute_python" }], next: "zbrush_scene__get_scene_info" }));
     const out = await rpc(env, viaCall("zbrush_scene__list_subtools"));
-    assert.equal(out.result.content[0].text, hits);
+    assert.deepEqual(JSON.parse(out.result.content[0].text), { subtools: [{ name: "Cube", index: 0 }], next: "zbrush_scene__get_scene_info" });
   });
 });
 
@@ -268,12 +268,14 @@ describe("limits and upstream failures", () => {
     assert.match(out.error.message, /do not retry/);
   });
 
-  it("the timeout defaults to 95 seconds and is bounded", async () => {
-    const h = async (v: string | undefined) => ((await (await (await import("./helpers")).get(makeEnv({ UPSTREAM_TIMEOUT_MS: v }), "/health", "8.8.8.8")).json()) as any).upstream_timeout_ms;
-    assert.equal(await h(undefined), 95000);
-    assert.equal(await h("120000"), 120000);
-    assert.equal(await h("5"), 95000);
-    assert.equal(await h("99999999"), 95000);
+  it("the timeout defaults to 95 seconds and is capped at 99 seconds", () => {
+    const t = (v: string | undefined) => timeoutMs({ UPSTREAM_TIMEOUT_MS: v });
+    assert.equal(t(undefined), 95000);
+    assert.equal(t("60000"), 60000);
+    assert.equal(t("120000"), 99000);
+    assert.equal(t("99999999"), 99000);
+    assert.equal(t("5"), 95000);
+    assert.equal(t("abc"), 95000);
   });
 
   it("an unreachable PC gives a generic message", async () => {

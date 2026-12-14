@@ -99,8 +99,6 @@ describe("path arguments through the Worker", () => {
     ["zbrush_viewport__capture_turntable", { output_dir: "C:\\Windows" }],
     ["zbrush_viewport__capture_turntable", { output_dir: "C:\\ZBrushMCP", prefix: "..\\..\\evil" }],
     ["zbrush_import_to_scene__import_to_scene", { asset_id: "a", variants: [{ local_path: "C:\\ZBrushMCP\\ok.obj" }, { local_path: "C:\\secret\\x.obj" }] }],
-    ["zbrush_dialog__get_active_dialog", { output_dir: "C:\\Windows\\Temp" }],
-    ["zbrush_dialog__click_dialog_button", { button_name: "OK", output_dir: "D:\\x" }],
   ];
   for (const [tool, args] of cases) {
     it(`refuses ${tool} ${JSON.stringify(args)} without contacting the PC`, async () => {

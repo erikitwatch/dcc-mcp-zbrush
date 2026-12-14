@@ -21,16 +21,14 @@ describe("HTTP shell", () => {
       const text = await res.text();
       const body = JSON.parse(text);
       assert.equal(body.ok, true);
-      assert.equal(body.upstream_configured, true);
-      assert.equal(body.path_root, "C:\\ZBrushMCP");
-      assert.equal(body.upstream_timeout_ms, 95000);
+      assert.deepEqual(Object.keys(body).sort(), ["allow_list", "introspectionConfigured", "ip_allowlist", "issuerConfigured", "mcp", "ok", "service"]);
       for (const s of SECRET_VALUES) assert.ok(!text.includes(s), "secret in health output");
     }
   });
 
-  it("health reports a missing Access token", async () => {
-    const body = (await (await get(makeEnv({ CF_ACCESS_CLIENT_SECRET: undefined }), "/health", BROWSER_IP)).json()) as any;
-    assert.equal(body.upstream_configured, false);
+  it("health does not reveal the folder, the upstream, limits or tool counts", async () => {
+    const text = await (await get(env, "/health", BROWSER_IP)).text();
+    for (const word of ["ZBrushMCP", "upstream", "path_root", "tools", "skills", "timeout", "mary-zbrush", "example.test"]) assert.ok(!text.toLowerCase().includes(word.toLowerCase()), word);
   });
 
   it("the MCP endpoint and discovery documents answer 403 from outside the allowed range", async () => {
