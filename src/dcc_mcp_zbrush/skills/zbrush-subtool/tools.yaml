@@ -70,9 +70,10 @@ tools:
       Duplicate the active subtool by default, run native ZRemesher toward a
       bounded target face count, and report before/after counts plus elapsed
       time. Use to create a lower-density copy for export or readable
-      PolyFrame evidence while preserving the source mesh.
+      PolyFrame evidence while preserving the source mesh. Runs as an async
+      job: the call returns a job_id to poll with jobs_get_status.
     source_file: scripts/remesh_active_subtool.py
-    execution: sync
+    execution: async
     job_strategy: monolithic
     affinity: main
     enforce_thread_affinity: true
@@ -148,9 +149,10 @@ tools:
       Create and atomically export one normal or displacement map from the
       active subtool. Requires usable UVs, writes TIFF, suppresses scripted
       action feedback, and fails without replacing an existing output unless
-      overwrite is true.
+      overwrite is true. Runs as an async job: the call returns a job_id to poll
+      with jobs_get_status.
     source_file: scripts/bake_active_subtool_map.py
-    execution: sync
+    execution: async
     job_strategy: monolithic
     affinity: main
     enforce_thread_affinity: true

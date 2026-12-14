@@ -12,6 +12,13 @@ Progressive loading stages for `dcc-mcp-zbrush`. Minimal mode loads **bootstrap 
 | `pipeline` | `zbrush-import-to-scene` | no |
 | `recovery` | `zbrush-dialog` | no |
 
+## Long-running tools
+
+`remesh_active_subtool`, `bake_active_subtool_map` and `capture_turntable` are `execution: async`. The
+call returns `{job_id, status: "pending"}` at once; poll the core `jobs_get_status` tool until the status is
+`completed`, `failed`, `cancelled` or `interrupted`. Cancelling only stops a job that has not started: once
+ZBrush is running it, the operation cannot be aborted.
+
 ## Common chains
 
 | Task | Chain |

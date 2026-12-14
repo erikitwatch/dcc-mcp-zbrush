@@ -5,9 +5,10 @@ tools:
       document frame per angle. Existing frame files with the same prefix are
       replaced only after each staged export succeeds. Restores the original
       tool transform and PolyFrame state while suppressing scripted action
-      feedback. The host timeout grows with the frame count.
+      feedback. The host timeout grows with the frame count. Runs as an async job:
+      the call returns a job_id to poll with jobs_get_status.
     source_file: scripts/capture_turntable.py
-    execution: sync
+    execution: async
     job_strategy: monolithic
     affinity: main
     enforce_thread_affinity: true
