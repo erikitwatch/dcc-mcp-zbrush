@@ -49,6 +49,14 @@ def _run_embedded(code: str, context: Optional[Dict[str, Any]]) -> dict:
 
 def execute_python(code: str, context: Optional[Dict[str, Any]] = None) -> dict:
     """Execute Python in embedded mode or via the sidecar socket bridge."""
+    from dcc_mcp_zbrush import _env  # noqa: PLC0415
+
+    if not _env.resolve_allow_execute_python():
+        return skill_error(
+            "execute_python is disabled",
+            "EXECUTE_PYTHON_DISABLED",
+            prompt=f"Set {_env.ENV_ALLOW_EXECUTE_PYTHON}=1 before starting the sidecar to allow it.",
+        )
     try:
         from dcc_mcp_zbrush._version_probe import is_zbrush_available  # noqa: PLC0415
 

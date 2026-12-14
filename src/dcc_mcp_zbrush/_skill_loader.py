@@ -6,6 +6,8 @@ from typing import Iterable, Optional, Tuple
 
 from dcc_mcp_core import MinimalModeConfig
 
+EXECUTE_PYTHON_SKILL = "zbrush-execute-python"
+
 MINIMAL_SKILLS: Tuple[str, ...] = ("zbrush-scripting", "zbrush-scene")
 
 STAGES: Tuple[str, ...] = (

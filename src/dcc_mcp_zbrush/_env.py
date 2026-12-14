@@ -16,6 +16,7 @@ ENV_SOCKET_PORT = "DCC_MCP_ZBRUSH_SOCKET_PORT"
 ENV_AUTOSTART = "DCC_MCP_ZBRUSH_AUTOSTART"
 ENV_ENABLE_GATEWAY_FAILOVER = "DCC_MCP_ZBRUSH_ENABLE_GATEWAY_FAILOVER"
 ENV_ACK_TIMEOUT = "DCC_MCP_ZBRUSH_ACK_TIMEOUT"
+ENV_ALLOW_EXECUTE_PYTHON = "DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON"
 ENV_OBJ_PREFLIGHT_MAX_MB = "DCC_MCP_ZBRUSH_OBJ_PREFLIGHT_MAX_MB"
 
 DEFAULT_SOCKET_PORT = 9876
@@ -116,3 +117,8 @@ def resolve_obj_preflight_max_bytes() -> int:
             logger.warning("Invalid %s=%r; using %d", ENV_OBJ_PREFLIGHT_MAX_MB, raw, DEFAULT_OBJ_PREFLIGHT_MAX_MB)
             megabytes = DEFAULT_OBJ_PREFLIGHT_MAX_MB
     return megabytes * 1024 * 1024
+
+
+def resolve_allow_execute_python() -> bool:
+    """True only when ``DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON`` opts in to raw Python execution."""
+    return _env_truthy(ENV_ALLOW_EXECUTE_PYTHON)

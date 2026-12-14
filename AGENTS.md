@@ -119,7 +119,7 @@ a running server.
 search_skills(query="subtool") → find skill
 load_skill("zbrush-scene") → expand tools
 call zbrush_scene__list_subtools
-execute_python only when no typed skill fits
+execute_python is off by default; DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON=1 enables zbrush-execute-python
 ```
 
 Default minimal mode loads zbrush-scripting, zbrush-scene.

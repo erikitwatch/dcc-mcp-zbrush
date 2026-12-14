@@ -232,12 +232,14 @@ AI Agent → Gateway :9765 → OS-assigned MCP instance → ZBrushMcpServer
 | `DCC_MCP_ZBRUSH_SOCKET_PORT` | `9876` | Socket bridge port (sidecar) |
 | `DCC_MCP_GATEWAY_PORT` | `9765` | Gateway election port |
 | `DCC_MCP_MINIMAL` | `1` | Progressive skill loading |
+| `DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON` | `0` | Opt in to the `zbrush-execute-python` skill (raw Python in ZBrush) |
 
 ## Bundled skills
 
 | Skill | Tools |
 |-------|-------|
-| `zbrush-scripting` | `execute_python`, `get_session_info` |
+| `zbrush-scripting` | `get_session_info` |
+| `zbrush-execute-python` (opt-in) | `execute_python` |
 | `zbrush-scene` | `get_scene_info`, `list_subtools` |
 | `zbrush-subtool` | `select_subtool`, `get_subtool_status`, `inspect_active_mesh`, `remesh_active_subtool`, `refine_active_subtool`, `bake_active_subtool_map` |
 | `zbrush-brush` | `create_wrinkle_brush`, `load_wrinkle_brush` |

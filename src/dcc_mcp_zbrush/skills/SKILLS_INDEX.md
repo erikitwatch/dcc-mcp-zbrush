@@ -26,13 +26,14 @@ Progressive loading stages for `dcc-mcp-zbrush`. Minimal mode loads **bootstrap 
 | Export to OBJ | `zbrush_subtool__select_subtool` → `load_skill("zbrush-interchange")` → `zbrush_interchange__export_active_subtool_obj` |
 | Import OBJ asset | `load_skill("zbrush-import-to-scene")` → `zbrush_import_to_scene__import_to_scene` → `zbrush_scene__list_subtools` |
 | Answer a blocking popup | `load_skill("zbrush-dialog")` → `zbrush_dialog__get_active_dialog` → `zbrush_dialog__click_dialog_button` |
-| Escape hatch | `load_skill("zbrush-scripting")` → `zbrush_scripting__execute_python` (last resort) |
+| Escape hatch (opt-in) | set `DCC_MCP_ZBRUSH_ALLOW_EXECUTE_PYTHON=1`, then `load_skill("zbrush-execute-python")` → `zbrush_execute_python__execute_python` (last resort) |
 
 ## Skill inventory
 
 | Skill | Tools | Layer |
 |-------|-------|-------|
-| `zbrush-scripting` | `execute_python`, `get_session_info` | thin-harness |
+| `zbrush-scripting` | `get_session_info` | thin-harness |
+| `zbrush-execute-python` (opt-in, `optin_skills/`) | `execute_python` | thin-harness |
 | `zbrush-scene` | `get_scene_info`, `list_subtools` | domain |
 | `zbrush-subtool` | `select_subtool`, `get_subtool_status`, `inspect_active_mesh`, `refine_active_subtool`, `bake_active_subtool_map` | domain |
 | `zbrush-brush` | `create_wrinkle_brush`, `load_wrinkle_brush` | domain |
