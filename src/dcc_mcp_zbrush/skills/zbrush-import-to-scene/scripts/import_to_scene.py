@@ -60,6 +60,25 @@ def _discard_duplicate(zbc: Any, subtool_count_before: int) -> bool:
         return False
 
 
+def _preflight_failure(file_path: str) -> Optional[Dict[str, Any]]:
+    """Scan the OBJ before anything is sent to ZBrush.
+
+    A face with more than four vertices makes ZBrush's OBJ importer raise a
+    blocking Note. While it is open the main thread holds the GIL and the
+    bridge cannot answer, so refuse before pressing Tool:Import. A missing file
+    is left for the host to report.
+    """
+    abs_path = os.path.abspath(file_path)
+    if not os.path.isfile(abs_path):
+        return None
+    preflight = scan_obj_oversized_faces(abs_path)
+    if not preflight["ok"]:
+        return obj_preflight_unverifiable_error(preflight)
+    if preflight["oversized"]:
+        return obj_preflight_error(preflight)
+    return None
+
+
 def _import(zbc: Any, file_path: str) -> Dict[str, Any]:
     abs_path = os.path.abspath(file_path)
     if not os.path.isfile(abs_path):
@@ -69,14 +88,6 @@ def _import(zbc: Any, file_path: str) -> Dict[str, Any]:
             "error": "FILE_NOT_FOUND",
             "imported_nodes": [],
         }
-    # A face with more than four vertices makes ZBrush's OBJ importer raise a
-    # blocking Note. While it is open the main thread holds the GIL and the
-    # bridge cannot answer, so refuse before pressing Tool:Import.
-    preflight = scan_obj_oversized_faces(abs_path)
-    if not preflight["ok"]:
-        return obj_preflight_unverifiable_error(preflight)
-    if preflight["oversized"]:
-        return obj_preflight_error(preflight)
     can_duplicate = zbc.exists(_DUPLICATE_CONTROL) and zbc.is_enabled(_DUPLICATE_CONTROL)
     if not can_duplicate and not _active_mesh_is_empty(zbc):
         return {
@@ -185,7 +196,7 @@ def import_to_scene(
         )
 
     warnings = []
-    payload = run_in_zbrush(
+    payload = _preflight_failure(variant.local_path) or run_in_zbrush(
         lambda zbc: _import(zbc, variant.local_path),
         "import_to_scene",
         allow_domain_failure=True,

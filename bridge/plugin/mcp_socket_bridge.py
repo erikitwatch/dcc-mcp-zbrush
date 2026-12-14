@@ -203,117 +203,27 @@ def _read_sdk_version(zbc):
     return version, edition
 
 
-# ── OBJ face-size preflight ──────────────────────────────────────────────
-# Mirrors dcc_mcp_zbrush._obj_preflight. This plugin is vendored into ZBrush
-# and may run without dcc-mcp-zbrush importable, so the logic is duplicated
-# here rather than imported. Keep the two copies in step.
+# ── OBJ size guard ───────────────────────────────────────────────────────
+# The face-size scan runs in the sidecar before a request is sent
+# (dcc_mcp_zbrush._obj_preflight). This plugin only does the cheap size check,
+# so no file is read on ZBrush's main thread.
 
-_MAX_FACE_VERTICES = 4
-_PREFLIGHT_MAX_FACES = 8
-_PREFLIGHT_MAX_BYTES = 256 * 1024 * 1024
-
-
-def _iter_obj_lines(stream):
-    """Yield ``(line_number, content)`` with BOM, comments and continuations resolved.
-
-    Mirrors ``dcc_mcp_zbrush._obj_preflight._iter_obj_lines``. A UTF-8 BOM
-    would otherwise hide a leading ``f`` record, and a trailing backslash
-    continues a face onto the next line — counting per line under-counts it.
-    Both cases would let an over-large face through to Tool:Import.
-    """
-    pending = ""
-    pending_start = 0
-    for line_number, raw_line in enumerate(stream, start=1):
-        line = raw_line.lstrip("\ufeff").rstrip("\n").rstrip("\r")
-        if not pending:
-            pending_start = line_number
-        comment = line.find("#")
-        if comment != -1:
-            line = line[:comment]
-        stripped = line.strip()
-        if stripped.endswith("\\"):
-            pending += stripped[:-1] + " "
-            continue
-        combined = pending + stripped
-        pending = ""
-        if combined:
-            yield pending_start, combined
-    if pending.strip():
-        yield pending_start, pending.strip()
+_PREFLIGHT_MAX_MB_ENV = "DCC_MCP_ZBRUSH_OBJ_PREFLIGHT_MAX_MB"
+_PREFLIGHT_DEFAULT_MAX_MB = 1024
 
 
-def _scan_obj_oversized_faces(path, max_faces=_PREFLIGHT_MAX_FACES, max_bytes=_PREFLIGHT_MAX_BYTES):
-    """Stream an OBJ and report faces with more than ``_MAX_FACE_VERTICES`` vertices.
-
-    ZBrush's OBJ importer triangulates on load; an over-large face makes it raise
-    a blocking Note. While that Note is open the main thread sits in a native
-    ``GetSystemInput`` loop holding the GIL, so the bridge cannot answer or
-    dismiss it. Validating here keeps the Note from ever opening.
-
-    ``ok=False`` means "could not verify"; callers must refuse the import rather
-    than fail open.
-    """
-    result = {
-        "ok": False,
-        "faces_checked": 0,
-        "oversized": [],
-        "truncated": False,
-        "max_face_vertices": _MAX_FACE_VERTICES,
-        "size_bytes": None,
-        "reason": None,
-    }
+def _obj_size_guard(path):
+    """Return a preflight failure when the OBJ is unreadable or over the size cap, else ``None``."""
+    megabytes = _env_int(_PREFLIGHT_MAX_MB_ENV, _PREFLIGHT_DEFAULT_MAX_MB)
+    if megabytes <= 0:
+        megabytes = _PREFLIGHT_DEFAULT_MAX_MB
     try:
         size_bytes = os.path.getsize(path)
     except OSError:
-        result["reason"] = "UNREADABLE"
-        return result
-
-    result["size_bytes"] = size_bytes
-    if size_bytes > max_bytes:
-        result["reason"] = "FILE_TOO_LARGE"
-        return result
-
-    oversized = []
-    faces_checked = 0
-    try:
-        with open(path, "r", encoding="utf-8", errors="strict") as stream:
-            for line_number, line in _iter_obj_lines(stream):
-                tokens = line.split()
-                if not tokens or tokens[0] != "f":
-                    continue
-
-                faces_checked += 1
-                vertex_count = len([token for token in tokens[1:] if token])
-                if vertex_count > _MAX_FACE_VERTICES:
-                    oversized.append({"line": line_number, "vertex_count": vertex_count})
-                    if len(oversized) >= max_faces:
-                        result["truncated"] = True
-                        break
-    except (OSError, UnicodeDecodeError):
-        result["reason"] = "UNREADABLE"
-        return result
-
-    result["ok"] = True
-    result["faces_checked"] = faces_checked
-    result["oversized"] = oversized
-    return result
-
-
-def _obj_preflight_error(preflight):
-    faces = preflight.get("oversized") or []
-    count = len(faces)
-    plural = "face" if count == 1 else "faces"
-    return {
-        "success": False,
-        "message": (
-            "OBJ has {} {} with more than {} vertices; ZBrush would open a "
-            "blocking Note. Triangulate or quadrangulate the mesh first "
-            "(ZRemesher or an external DCC) and retry."
-        ).format(count, plural, _MAX_FACE_VERTICES),
-        "error": "OBJ_FACE_TOO_LARGE",
-        "imported_nodes": [],
-        "preflight": preflight,
-    }
+        return {"ok": False, "reason": "UNREADABLE", "size_bytes": None}
+    if size_bytes > megabytes * 1024 * 1024:
+        return {"ok": False, "reason": "FILE_TOO_LARGE", "size_bytes": size_bytes}
+    return None
 
 
 def _obj_preflight_unverifiable_error(preflight):
@@ -989,13 +899,9 @@ def _import_to_scene(file_path: str) -> Dict[str, Any]:
             "error": "FILE_NOT_FOUND",
             "imported_nodes": [],
         }
-    # Refuse faces ZBrush cannot triangulate: they raise a blocking Note that
-    # the bridge cannot observe or dismiss while the GIL is held.
-    preflight = _scan_obj_oversized_faces(abs_path)
-    if not preflight["ok"]:
-        return _obj_preflight_unverifiable_error(preflight)
-    if preflight["oversized"]:
-        return _obj_preflight_error(preflight)
+    guard = _obj_size_guard(abs_path)
+    if guard is not None:
+        return _obj_preflight_unverifiable_error(guard)
     zbc = _import_zbc()
     can_duplicate = zbc.exists(_DUPLICATE_CONTROL) and zbc.is_enabled(_DUPLICATE_CONTROL)
     if not can_duplicate and not _active_mesh_is_empty(zbc):

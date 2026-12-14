@@ -6,20 +6,26 @@ main thread sits in a native ``GetSystemInput`` loop holding the GIL, so the
 sidecar socket bridge cannot answer or dismiss it. Validating up front keeps
 the Note from ever opening.
 
-This module is deliberately dependency-free and Python 3.7 compatible: the
-in-ZBrush bridge plugin embeds a copy of the same logic and runs on ZBrush's
-embedded interpreter.
+The scan runs in the sidecar process before a request is sent, never on
+ZBrush's main thread; the bridge plugin only guards the file's size.
 """
 
 from __future__ import annotations
 
+import copy
 import os
-from typing import Any, Dict, List
+import threading
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional, Tuple
+
+from dcc_mcp_zbrush import _env
 
 MAX_FACE_VERTICES = 4
 
 DEFAULT_MAX_FACES = 8
-DEFAULT_MAX_BYTES = 256 * 1024 * 1024
+_CACHE_LIMIT = 32
+_CACHE: "OrderedDict[Tuple[str, int, int, int], Dict[str, Any]]" = OrderedDict()
+_CACHE_LOCK = threading.Lock()
 
 _FACE_PREFIX = "f"
 
@@ -71,12 +77,16 @@ def scan_obj_oversized_faces(
     path: str,
     *,
     max_faces: int = DEFAULT_MAX_FACES,
-    max_bytes: int = DEFAULT_MAX_BYTES,
+    max_bytes: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Scan an OBJ for faces with more than ``MAX_FACE_VERTICES`` vertices.
 
     Streams the file and stops early once ``max_faces`` offenders are found, so
-    a hostile or pathological mesh cannot produce an unbounded report.
+    a hostile or pathological mesh cannot produce an unbounded report. Files
+    larger than ``max_bytes`` (``DCC_MCP_ZBRUSH_OBJ_PREFLIGHT_MAX_MB``, 1024 MB
+    by default) are refused. Text is decoded with ``errors="replace"``, so
+    non-UTF-8 comments or ``mtllib`` names do not fail the scan. Results are
+    cached by path, modification time and size.
 
     Returns a dict with ``ok``, ``faces_checked``, ``oversized`` (a list of
     ``{"line": int, "vertex_count": int}``), ``truncated``, ``size_bytes`` and
@@ -93,23 +103,43 @@ def scan_obj_oversized_faces(
         "reason": None,
     }
 
+    limit = _env.resolve_obj_preflight_max_bytes() if max_bytes is None else max_bytes
+    abs_path = os.path.abspath(path)
     try:
-        size_bytes = os.path.getsize(path)
+        stat = os.stat(abs_path)
     except OSError:
         result["reason"] = "UNREADABLE"
         return result
 
+    size_bytes = stat.st_size
     result["size_bytes"] = size_bytes
-    if size_bytes > max_bytes:
+    if size_bytes > limit:
         result["reason"] = "FILE_TOO_LARGE"
         return result
 
+    key = (abs_path, stat.st_mtime_ns, size_bytes, max_faces)
+    with _CACHE_LOCK:
+        cached = _CACHE.get(key)
+        if cached is not None:
+            _CACHE.move_to_end(key)
+            return copy.deepcopy(cached)
+
+    scanned = _scan(abs_path, max_faces, result)
+    if scanned["ok"]:
+        with _CACHE_LOCK:
+            _CACHE[key] = copy.deepcopy(scanned)
+            while len(_CACHE) > _CACHE_LIMIT:
+                _CACHE.popitem(last=False)
+    return scanned
+
+
+def _scan(path: str, max_faces: int, result: Dict[str, Any]) -> Dict[str, Any]:
     oversized: List[Dict[str, int]] = []
     faces_checked = 0
     truncated = False
 
     try:
-        with open(path, "r", encoding="utf-8", errors="strict") as stream:
+        with open(path, "r", encoding="utf-8", errors="replace") as stream:
             for line_number, line in _iter_obj_lines(stream):
                 tokens = line.split()
                 if not tokens or tokens[0] != _FACE_PREFIX:
@@ -122,7 +152,7 @@ def scan_obj_oversized_faces(
                     if len(oversized) >= max_faces:
                         truncated = True
                         break
-    except (OSError, UnicodeDecodeError):
+    except OSError:
         result["reason"] = "UNREADABLE"
         return result
 

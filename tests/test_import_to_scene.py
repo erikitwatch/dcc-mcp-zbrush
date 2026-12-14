@@ -305,6 +305,49 @@ class TestImportToSceneSkill:
         mock_zbc.press.assert_not_called()
         mock_zbc.set_next_filename.assert_not_called()
 
+    def test_pentagon_obj_is_never_sent_to_the_host(self, tmp_path) -> None:
+        """The scan runs in the sidecar, so a bad mesh never reaches the bridge."""
+        asset_file = tmp_path / "pentagon.obj"
+        asset_file.write_text("v 0 0 0\nf 1 2 3 4 5\n", encoding="utf-8")
+        mod = _load_script("import_to_scene.py")
+        run_in_zbrush = MagicMock()
+
+        with patch("dcc_mcp_zbrush._skill_host.run_in_zbrush", run_in_zbrush):
+            result = mod.import_to_scene(
+                asset_id="arch/pentagon",
+                variants=[{"local_path": str(asset_file), "format": "obj"}],
+            )
+
+        assert result["error"] == "OBJ_FACE_TOO_LARGE"
+        run_in_zbrush.assert_not_called()
+
+    def test_preflight_runs_before_the_host_call(self, tmp_path) -> None:
+        asset_file = tmp_path / "quad.obj"
+        asset_file.write_text("v 0 0 0\nf 1 2 3 4\n", encoding="utf-8")
+        mod = _load_script("import_to_scene.py")
+        order: list[str] = []
+        real_scan = mod.scan_obj_oversized_faces
+
+        def scan(path):
+            order.append("scan")
+            return real_scan(path)
+
+        def run(embedded, method, **kwargs):
+            order.append("send")
+            return {"success": True, "imported_nodes": ["quad"], "file_path": kwargs["file_path"]}
+
+        with (
+            patch.object(mod, "scan_obj_oversized_faces", scan),
+            patch("dcc_mcp_zbrush._skill_host.run_in_zbrush", run),
+        ):
+            result = mod.import_to_scene(
+                asset_id="arch/quad",
+                variants=[{"local_path": str(asset_file), "format": "obj"}],
+            )
+
+        assert result["success"] is True
+        assert order == ["scan", "send"]
+
     def test_quad_obj_still_imports(self, tmp_path) -> None:
         asset_file = tmp_path / "quad.obj"
         asset_file.write_text(
