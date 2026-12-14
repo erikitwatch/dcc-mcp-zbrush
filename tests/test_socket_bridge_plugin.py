@@ -637,20 +637,184 @@ def test_bridge_aborts_import_when_duplicate_fails(tmp_path) -> None:
     assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
 
 
+def _export_zbc(content: bytes = b"o asset\n") -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.get_active_tool_path.return_value = r"F:\models\asset"
+    state: dict[str, str] = {}
+    mock_zbc.set_next_filename.side_effect = lambda path: state.update(path=path)
+
+    def press(item_path: str) -> None:
+        if item_path == "Tool:Export" and content:
+            Path(state["path"]).write_bytes(content)
+
+    mock_zbc.press.side_effect = press
+    return mock_zbc
+
+
 def test_bridge_exports_without_drawing_ui_actions(tmp_path) -> None:
     bridge = _load_bridge_plugin()
     output_path = tmp_path / "asset.obj"
-    mock_zbc = MagicMock()
-    mock_zbc.get_active_tool_path.return_value = r"F:\models\asset"
+    mock_zbc = _export_zbc()
     bridge._import_zbc = lambda: mock_zbc
 
     result = bridge._export_active_subtool_obj(str(output_path))
 
     assert result["subtool_name"] == "asset"
-    mock_zbc.set_next_filename.assert_called_once_with(str(output_path))
+    assert result["output_path"] == str(output_path)
+    assert result["bytes"] == len(b"o asset\n")
+    assert output_path.read_bytes() == b"o asset\n"
+    assert [item.name for item in tmp_path.iterdir()] == ["asset.obj"]
     mock_zbc.press.assert_called_once_with("Tool:Export")
     mock_zbc.freeze.assert_not_called()
     assert mock_zbc.show_actions.call_args_list == [call(0), call(1)]
+
+
+@pytest.mark.parametrize(
+    "output_path, error",
+    [
+        ("", "OUTPUT_PATH_NOT_ABSOLUTE"),
+        ("asset.obj", "OUTPUT_PATH_NOT_ABSOLUTE"),
+        ("relative/dir/asset.obj", "OUTPUT_PATH_NOT_ABSOLUTE"),
+    ],
+)
+def test_bridge_export_requires_an_absolute_path(output_path, error) -> None:
+    bridge = _load_bridge_plugin()
+    bridge._import_zbc = MagicMock()
+
+    result = bridge._export_active_subtool_obj(output_path)
+
+    assert result["error"] == error
+    bridge._import_zbc.assert_not_called()
+
+
+def test_bridge_export_requires_an_obj_extension(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    bridge._import_zbc = MagicMock()
+
+    for name in ("asset.fbx", "asset", "asset.obj.txt"):
+        result = bridge._export_active_subtool_obj(str(tmp_path / name))
+        assert result["error"] == "UNSUPPORTED_FORMAT"
+
+    bridge._import_zbc.assert_not_called()
+
+
+def test_bridge_export_requires_an_existing_directory(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    bridge._import_zbc = MagicMock()
+
+    result = bridge._export_active_subtool_obj(str(tmp_path / "missing" / "asset.obj"))
+
+    assert result["error"] == "OUTPUT_DIR_MISSING"
+    bridge._import_zbc.assert_not_called()
+
+
+def test_bridge_export_refuses_to_replace_an_existing_file_by_default(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "asset.obj"
+    output_path.write_bytes(b"original")
+    mock_zbc = _export_zbc()
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._export_active_subtool_obj(str(output_path))
+
+    assert result["error"] == "OUTPUT_EXISTS"
+    assert output_path.read_bytes() == b"original"
+    mock_zbc.press.assert_not_called()
+
+
+def test_bridge_export_replaces_an_existing_file_when_overwrite_is_true(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "asset.obj"
+    output_path.write_bytes(b"original")
+    bridge._import_zbc = lambda: _export_zbc(b"new mesh")
+
+    result = bridge._export_active_subtool_obj(str(output_path), True)
+
+    assert result["bytes"] == len(b"new mesh")
+    assert output_path.read_bytes() == b"new mesh"
+    assert [item.name for item in tmp_path.iterdir()] == ["asset.obj"]
+
+
+def test_bridge_export_reports_a_missing_export_and_keeps_the_existing_file(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "asset.obj"
+    output_path.write_bytes(b"original")
+    mock_zbc = MagicMock()
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._export_active_subtool_obj(str(output_path), True)
+
+    assert result["error"] == "EXPORT_FAILED"
+    assert output_path.read_bytes() == b"original"
+    assert [item.name for item in tmp_path.iterdir()] == ["asset.obj"]
+
+
+def test_bridge_export_reports_an_empty_export_and_removes_it(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "asset.obj"
+    mock_zbc = MagicMock()
+    state: dict[str, str] = {}
+    mock_zbc.set_next_filename.side_effect = lambda path: state.update(path=path)
+    mock_zbc.press.side_effect = lambda _item_path: Path(state["path"]).write_bytes(b"")
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._export_active_subtool_obj(str(output_path))
+
+    assert result["error"] == "EXPORT_FAILED"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_bridge_export_does_not_replace_a_file_that_appears_during_the_export(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "asset.obj"
+    mock_zbc = _export_zbc()
+    export = mock_zbc.press.side_effect
+
+    def press(item_path: str) -> None:
+        export(item_path)
+        output_path.write_bytes(b"raced")
+
+    mock_zbc.press.side_effect = press
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._export_active_subtool_obj(str(output_path))
+
+    assert result["error"] == "OUTPUT_EXISTS"
+    assert output_path.read_bytes() == b"raced"
+    assert [item.name for item in tmp_path.iterdir()] == ["asset.obj"]
+
+
+def test_bridge_export_cleans_up_the_staging_file_when_zbrush_fails(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    mock_zbc = _export_zbc()
+    export = mock_zbc.press.side_effect
+
+    def press(item_path: str) -> None:
+        export(item_path)
+        raise RuntimeError("export crashed")
+
+    mock_zbc.press.side_effect = press
+    bridge._import_zbc = lambda: mock_zbc
+
+    with pytest.raises(RuntimeError, match="export crashed"):
+        bridge._export_active_subtool_obj(str(tmp_path / "asset.obj"))
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_bridge_export_dispatch_passes_overwrite_through(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "asset.obj"
+    output_path.write_bytes(b"original")
+    bridge._import_zbc = lambda: _export_zbc(b"new")
+
+    refused = bridge._handle_zbrush_request("export_active_subtool_obj", {"output_path": str(output_path)}, 1)
+    replaced = bridge._handle_zbrush_request(
+        "export_active_subtool_obj", {"output_path": str(output_path), "overwrite": True}, 2
+    )
+
+    assert refused["result"]["error"] == "OUTPUT_EXISTS"
+    assert replaced["result"]["bytes"] == 3
 
 
 def test_bridge_captures_turntable_and_restores_transform(tmp_path) -> None:

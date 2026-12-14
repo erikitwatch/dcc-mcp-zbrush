@@ -697,3 +697,81 @@ def test_remesh_failure_without_a_duplicate_deletes_nothing() -> None:
         mod._remesh(mock_zbc, 50_000, False)
 
     assert call("Tool:SubTool:Delete") not in mock_zbc.press.call_args_list
+
+
+def test_export_tool_schema_has_overwrite_and_a_timeout_hint() -> None:
+    data = yaml.safe_load((_SKILLS_ROOT / "zbrush-interchange" / "tools.yaml").read_text(encoding="utf-8"))
+    export = next(tool for tool in data["tools"] if tool["name"] == "export_active_subtool_obj")
+
+    assert export["timeout_hint_secs"] == 300
+    assert export["input_schema"]["required"] == ["output_path"]
+    assert export["input_schema"]["properties"]["overwrite"]["default"] is False
+
+
+def _export_zbc(content: bytes = b"o asset\n") -> MagicMock:
+    mock_zbc = MagicMock()
+    mock_zbc.get_active_tool_path.return_value = "/ZBrush/asset"
+    state: dict[str, str] = {}
+    mock_zbc.set_next_filename.side_effect = lambda path: state.update(path=path)
+
+    def press(item_path: str) -> None:
+        if item_path == "Tool:Export" and content:
+            Path(state["path"]).write_bytes(content)
+
+    mock_zbc.press.side_effect = press
+    return mock_zbc
+
+
+def _export(mod, mock_zbc, **kwargs):
+    with patch(
+        "dcc_mcp_zbrush._skill_host.run_in_zbrush",
+        lambda embedded, *_a, **_k: embedded(mock_zbc),
+    ):
+        return mod.export_active_subtool_obj(**kwargs)
+
+
+def test_export_active_subtool_obj_writes_through_a_staging_file(tmp_path) -> None:
+    mod = _load_script("zbrush-interchange", "export_active_subtool_obj.py")
+    output_path = tmp_path / "asset.obj"
+
+    result = _export(mod, _export_zbc(), output_path=str(output_path))
+
+    assert result["success"] is True
+    assert result["context"]["bytes"] == len(b"o asset\n")
+    assert [item.name for item in tmp_path.iterdir()] == ["asset.obj"]
+
+
+def test_export_active_subtool_obj_validates_the_path(tmp_path) -> None:
+    mod = _load_script("zbrush-interchange", "export_active_subtool_obj.py")
+    mock_zbc = _export_zbc()
+
+    assert _export(mod, mock_zbc, output_path="asset.obj")["error"] == "OUTPUT_PATH_NOT_ABSOLUTE"
+    assert _export(mod, mock_zbc, output_path=str(tmp_path / "asset.fbx"))["error"] == "UNSUPPORTED_FORMAT"
+    assert _export(mod, mock_zbc, output_path=str(tmp_path / "gone" / "asset.obj"))["error"] == "OUTPUT_DIR_MISSING"
+    mock_zbc.press.assert_not_called()
+
+
+def test_export_active_subtool_obj_refuses_overwrite_unless_asked(tmp_path) -> None:
+    mod = _load_script("zbrush-interchange", "export_active_subtool_obj.py")
+    output_path = tmp_path / "asset.obj"
+    output_path.write_bytes(b"original")
+
+    refused = _export(mod, _export_zbc(b"new"), output_path=str(output_path))
+    replaced = _export(mod, _export_zbc(b"new"), output_path=str(output_path), overwrite=True)
+
+    assert refused["success"] is False
+    assert refused["error"] == "OUTPUT_EXISTS"
+    assert replaced["success"] is True
+    assert output_path.read_bytes() == b"new"
+
+
+def test_export_active_subtool_obj_fails_when_nothing_was_written(tmp_path) -> None:
+    mod = _load_script("zbrush-interchange", "export_active_subtool_obj.py")
+    output_path = tmp_path / "asset.obj"
+
+    result = _export(mod, _export_zbc(b""), output_path=str(output_path))
+
+    assert result["success"] is False
+    assert result["error"] == "EXPORT_FAILED"
+    assert not output_path.exists()
+    assert list(tmp_path.iterdir()) == []

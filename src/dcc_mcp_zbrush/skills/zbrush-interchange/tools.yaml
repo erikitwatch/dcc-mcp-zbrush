@@ -1,12 +1,15 @@
 tools:
   - name: export_active_subtool_obj
     description: >-
-      Export the currently active subtool to an OBJ file on disk. Overwrites an
-      existing file at output_path. Suppresses scripted action drawing and UI
-      redraws during export. Requires the parent directory to exist.
+      Export the currently active subtool to an OBJ file on disk. Requires an
+      absolute .obj path in an existing directory, exports to a staging file,
+      and fails if ZBrush writes nothing. Refuses to replace an existing file
+      unless overwrite is true. Suppresses scripted action drawing and UI
+      redraws during export.
     source_file: scripts/export_active_subtool_obj.py
     execution: sync
     affinity: main
+    timeout_hint_secs: 300
     group: core
     annotations:
       destructive_hint: true
@@ -18,7 +21,11 @@ tools:
       properties:
         output_path:
           type: string
-          description: Absolute or relative path for the exported OBJ file.
+          description: Absolute path ending in .obj for the exported file.
+        overwrite:
+          type: boolean
+          default: false
+          description: Replace an existing file at output_path. Off by default.
     next-tools:
       on-success:
         - zbrush_scene__get_scene_info

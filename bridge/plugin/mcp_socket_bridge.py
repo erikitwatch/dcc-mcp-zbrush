@@ -146,7 +146,10 @@ def _handle_zbrush_request(method: Any, params: Dict[str, Any], req_id: Any) -> 
         elif method == "load_wrinkle_brush":
             result = _load_wrinkle_brush(str(params.get("brush_path", "")))
         elif method == "export_active_subtool_obj":
-            result = _export_active_subtool_obj(str(params.get("output_path", "")))
+            result = _export_active_subtool_obj(
+                str(params.get("output_path", "")),
+                bool(params.get("overwrite", False)),
+            )
         elif method == "capture_turntable":
             result = _capture_turntable(
                 str(params.get("output_dir", "")),
@@ -806,26 +809,60 @@ def _load_wrinkle_brush(brush_path: str) -> Dict[str, Any]:
     }
 
 
-def _export_active_subtool_obj(output_path: str) -> Dict[str, Any]:
-    zbc = _import_zbc()
-    directory = os.path.dirname(os.path.abspath(output_path))
-    if directory and not os.path.isdir(directory):
+def _export_active_subtool_obj(output_path: str, overwrite: bool = False) -> Dict[str, Any]:
+    if not output_path or not os.path.isabs(output_path):
+        return {
+            "success": False,
+            "message": "output_path must be an absolute path",
+            "error": "OUTPUT_PATH_NOT_ABSOLUTE",
+            "output_path": output_path,
+        }
+    abs_path = os.path.abspath(output_path)
+    if os.path.splitext(abs_path)[1].lower() != ".obj":
+        return {
+            "success": False,
+            "message": "output_path must end in .obj",
+            "error": "UNSUPPORTED_FORMAT",
+            "output_path": abs_path,
+        }
+    directory = os.path.dirname(abs_path)
+    if not os.path.isdir(directory):
         return {
             "success": False,
             "message": f"Output directory does not exist: {directory}",
             "error": "OUTPUT_DIR_MISSING",
-            "output_path": output_path,
+            "output_path": abs_path,
         }
-    abs_path = os.path.abspath(output_path)
+    if os.path.exists(abs_path) and not overwrite:
+        return _output_exists_error(abs_path)
+
+    zbc = _import_zbc()
+    stem = os.path.splitext(os.path.basename(abs_path))[0]
+    stage_path = os.path.join(directory, f".{stem}-{os.getpid()}-{time.time_ns()}.obj")
 
     def export_obj() -> None:
-        zbc.set_next_filename(abs_path)
+        zbc.set_next_filename(stage_path)
         zbc.press("Tool:Export")
 
-    _run_quiet_ui(zbc, export_obj)
+    try:
+        _run_quiet_ui(zbc, export_obj)
+        if not os.path.isfile(stage_path) or os.path.getsize(stage_path) == 0:
+            return {
+                "success": False,
+                "message": "ZBrush did not export a non-empty OBJ file",
+                "error": "EXPORT_FAILED",
+                "output_path": abs_path,
+            }
+        if os.path.exists(abs_path) and not overwrite:
+            return _output_exists_error(abs_path)
+        os.replace(stage_path, abs_path)
+    finally:
+        if os.path.isfile(stage_path):
+            os.remove(stage_path)
     path = str(zbc.get_active_tool_path() or "")
     return {
         "output_path": abs_path,
+        "bytes": os.path.getsize(abs_path),
         "active_tool_path": path,
         "subtool_name": _subtool_name(path),
     }
