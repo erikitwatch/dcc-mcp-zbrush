@@ -1111,3 +1111,55 @@ def test_bake_dispatch_passes_overwrite_through(tmp_path) -> None:
 
     assert refused["result"]["error"] == "OUTPUT_EXISTS"
     assert replaced["result"]["bytes"] == len(b"new-map")
+
+
+def test_bake_stops_lowering_at_the_cap_and_restores_what_it_lowered(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    output_path = tmp_path / "normal.tif"
+    mock_zbc = _bake_zbc()
+    mock_zbc.is_enabled.side_effect = lambda path: True
+    bridge._import_zbc = lambda: mock_zbc
+
+    response = bridge._handle_zbrush_request(
+        "bake_active_subtool_map",
+        {"map_type": "normal", "output_path": str(output_path), "width": 512, "height": 512},
+        50,
+    )
+
+    assert response["error"]["code"] == -32000
+    assert "Lower Res did not finish after 16 presses" in response["error"]["message"]
+    presses = [item.args[0] for item in mock_zbc.press.call_args_list]
+    assert presses.count("Tool:Geometry:Lower Res") == 16
+    assert presses.count("Tool:Geometry:Higher Res") == 16
+    assert "Tool:Normal Map:Create NormalMap" not in presses
+    assert not output_path.exists()
+
+
+def test_import_stops_lowering_at_the_cap_and_deletes_the_duplicate(tmp_path) -> None:
+    bridge = _load_bridge_plugin()
+    asset_file = tmp_path / "asset.obj"
+    asset_file.write_bytes(b"obj")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.return_value = True
+    counts = {"subtools": 1}
+
+    def press(path: str) -> None:
+        if path == "Tool:SubTool:Duplicate":
+            counts["subtools"] += 1
+        elif path == "Tool:SubTool:Delete":
+            counts["subtools"] -= 1
+
+    mock_zbc.press.side_effect = press
+    mock_zbc.get_subtool_count.side_effect = lambda: counts["subtools"]
+    bridge._import_zbc = lambda: mock_zbc
+
+    result = bridge._import_to_scene(str(asset_file))
+
+    assert result["success"] is False
+    assert result["error"] == "IMPORT_FAILED"
+    assert "Lower Res did not finish after 16 presses" in result["message"]
+    presses = [item.args[0] for item in mock_zbc.press.call_args_list]
+    assert presses.count("Tool:Geometry:Lower Res") == 16
+    assert "Tool:Import" not in presses
+    assert result["duplicate_removed"] is True

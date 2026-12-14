@@ -34,6 +34,7 @@ _REQUEST_TIMEOUT_SECONDS = 600.0
 _MAX_REQUEST_TIMEOUT_SECONDS = 3600.0
 _POLYFRAME_CONTROL = "Transform:PolyF"
 _DUPLICATE_CONTROL = "Tool:SubTool:Duplicate"
+_MAX_LOWER_RES_STEPS = 16
 _DELETE_SUBTOOL_CONTROL = "Tool:SubTool:Delete"
 _REQUEST_QUEUE: "queue.Queue[Dict[str, Any]]" = queue.Queue()
 _BRIDGE_THREAD: Optional[threading.Thread] = None
@@ -582,6 +583,8 @@ def _bake_active_subtool_map(
             if tangent_control:
                 zbc.set(tangent_control, 1)
             while zbc.exists("Tool:Geometry:Lower Res") and zbc.is_enabled("Tool:Geometry:Lower Res"):
+                if lowered >= _MAX_LOWER_RES_STEPS:
+                    raise RuntimeError(f"Lower Res did not finish after {_MAX_LOWER_RES_STEPS} presses")
                 zbc.press("Tool:Geometry:Lower Res")
                 lowered += 1
             zbc.press(controls["create"])
@@ -947,8 +950,12 @@ def _import_to_scene(file_path: str) -> Dict[str, Any]:
                 return
         try:
             if can_duplicate:
+                lowered = 0
                 while zbc.exists("Tool:Geometry:Lower Res") and zbc.is_enabled("Tool:Geometry:Lower Res"):
+                    if lowered >= _MAX_LOWER_RES_STEPS:
+                        raise RuntimeError(f"Lower Res did not finish after {_MAX_LOWER_RES_STEPS} presses")
                     zbc.press("Tool:Geometry:Lower Res")
+                    lowered += 1
                 if zbc.exists("Tool:Geometry:Del Higher") and zbc.is_enabled("Tool:Geometry:Del Higher"):
                     zbc.press("Tool:Geometry:Del Higher")
             zbc.set_next_filename(abs_path)

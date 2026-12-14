@@ -12,6 +12,7 @@ from dcc_mcp_zbrush.api import with_zbrush, zb_error, zb_success
 
 _SUPPORTED_MAP_TYPES = {"normal", "displacement"}
 _SUPPORTED_EXTENSIONS = {".tif", ".tiff"}
+_MAX_LOWER_RES_STEPS = 16
 _MAP_SIZE_CONTROL = "Tool:UV Map:UV Map Size"
 _MAP_BORDER_CONTROL = "Tool:UV Map:UV Map Border"
 _MAP_CONTROLS = {
@@ -130,6 +131,8 @@ def _bake(
             if tangent_control:
                 zbc.set(tangent_control, 1)
             while zbc.exists("Tool:Geometry:Lower Res") and zbc.is_enabled("Tool:Geometry:Lower Res"):
+                if lowered >= _MAX_LOWER_RES_STEPS:
+                    raise RuntimeError(f"Lower Res did not finish after {_MAX_LOWER_RES_STEPS} presses")
                 zbc.press("Tool:Geometry:Lower Res")
                 lowered += 1
             zbc.press(controls["create"])

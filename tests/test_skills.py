@@ -523,3 +523,19 @@ def test_bake_active_subtool_map_forwards_overwrite_to_the_bridge(tmp_path) -> N
         assert seen["overwrite"] is True
         mod.bake_active_subtool_map(map_type="normal", output_path=str(tmp_path / "n.tif"))
         assert seen["overwrite"] is False
+
+
+def test_bake_active_subtool_map_stops_lowering_at_the_cap(tmp_path) -> None:
+    mod = _load_script("zbrush-subtool", "bake_active_subtool_map.py")
+    mock_zbc = MagicMock()
+    mock_zbc.exists.return_value = True
+    mock_zbc.is_enabled.return_value = True
+    mock_zbc.query_mesh3d.return_value = [0.0, 0.0, 1.0, 1.0]
+    mock_zbc.get.return_value = 1.0
+
+    with pytest.raises(RuntimeError, match="Lower Res did not finish after 16 presses"):
+        mod._bake(mock_zbc, "normal", str(tmp_path / "normal.tif"), 512, 512, True, 8)
+
+    presses = [item.args[0] for item in mock_zbc.press.call_args_list]
+    assert presses.count("Tool:Geometry:Lower Res") == 16
+    assert presses.count("Tool:Geometry:Higher Res") == 16

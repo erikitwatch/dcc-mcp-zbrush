@@ -25,6 +25,7 @@ from dcc_mcp_zbrush.api import with_zbrush, zb_error, zb_success
 
 _SUPPORTED_FORMATS = {AssetFormat.OBJ, AssetFormat.UNKNOWN}
 _DUPLICATE_CONTROL = "Tool:SubTool:Duplicate"
+_MAX_LOWER_RES_STEPS = 16
 _DELETE_SUBTOOL_CONTROL = "Tool:SubTool:Delete"
 
 
@@ -116,8 +117,12 @@ def _import(zbc: Any, file_path: str) -> Dict[str, Any]:
                 return
         try:
             if can_duplicate:
+                lowered = 0
                 while zbc.exists("Tool:Geometry:Lower Res") and zbc.is_enabled("Tool:Geometry:Lower Res"):
+                    if lowered >= _MAX_LOWER_RES_STEPS:
+                        raise RuntimeError(f"Lower Res did not finish after {_MAX_LOWER_RES_STEPS} presses")
                     zbc.press("Tool:Geometry:Lower Res")
+                    lowered += 1
                 if zbc.exists("Tool:Geometry:Del Higher") and zbc.is_enabled("Tool:Geometry:Del Higher"):
                     zbc.press("Tool:Geometry:Del Higher")
             zbc.set_next_filename(abs_path)
